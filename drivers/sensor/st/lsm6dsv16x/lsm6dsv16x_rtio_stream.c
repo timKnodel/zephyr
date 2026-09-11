@@ -628,6 +628,7 @@ static void lsm6dsv16x_read_status_cb(struct rtio *r, const struct rtio_sqe *sqe
 			.has_accel = 1,
 			.has_gyro = 0,
 			.has_temp = 0,
+			.channels = LSM6DSV16X_CHANNEL_ACCEL_XYZ,
 		};
 
 		memcpy(buf, &hdr, sizeof(hdr));
