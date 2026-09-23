@@ -28,6 +28,14 @@ LOG_MODULE_DECLARE(net_shell);
 /* Replies to probes older than this are treated as lost. */
 #define PING_SEQ_WINDOW 64
 
+enum ping_state {
+	PING_STATE_IDLE = 0,
+	PING_STATE_RUNNING,
+	PING_STATE_CLEANING,
+};
+
+static atomic_t ping_state = ATOMIC_INIT(PING_STATE_IDLE);
+
 static struct ping_context {
 	struct k_work_delayable work;
 	struct net_icmp_ctx icmp;
@@ -320,19 +328,43 @@ static int parse_arg(size_t *i, size_t argc, char *argv[])
 	return res;
 }
 
-static void ping_cleanup(struct ping_context *ctx)
+static const struct shell *ping_cleanup(struct ping_context *ctx, bool sync_work)
 {
+	const struct shell *sh;
+
+	if (!atomic_cas(&ping_state, PING_STATE_RUNNING, PING_STATE_CLEANING)) {
+		return NULL;
+	}
+
+	if (sync_work) {
+		struct k_work_sync sync;
+
+		k_work_cancel_delayable_sync(&ctx->work, &sync);
+	} else {
+		k_work_cancel_delayable(&ctx->work);
+	}
+
+	sh = ctx->sh;
 	(void)net_icmp_cleanup_ctx(&ctx->icmp);
-	shell_set_bypass(ctx->sh, NULL, NULL);
-	stats_print(ctx);
+	if (sh != NULL) {
+		stats_print(ctx);
+		shell_set_bypass(sh, NULL, NULL);
+		ctx->sh = NULL;
+	}
+
+	atomic_set(&ping_state, PING_STATE_IDLE);
+
+	return sh;
 }
 
 static void ping_done(struct ping_context *ctx)
 {
-	k_work_cancel_delayable(&ctx->work);
-	ping_cleanup(ctx);
-	/* Dummy write to refresh the prompt. */
-	shell_fprintf(ctx->sh, SHELL_NORMAL, "");
+	const struct shell *sh = ping_cleanup(ctx, false);
+
+	if (sh != NULL) {
+		/* Dummy write to refresh the prompt. */
+		shell_fprintf(sh, SHELL_NORMAL, "");
+	}
 }
 
 static void ping_work(struct k_work *work)
@@ -340,10 +372,15 @@ static void ping_work(struct k_work *work)
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct ping_context *ctx =
 			CONTAINER_OF(dwork, struct ping_context, work);
-	const struct shell *sh = ctx->sh;
+	const struct shell *sh;
 	struct net_icmp_ping_params params;
 	int ret;
 
+	if (atomic_get(&ping_state) != PING_STATE_RUNNING) {
+		return;
+	}
+
+	sh = ctx->sh;
 	ctx->sequence++;
 
 	if (ctx->sequence > ctx->count) {
@@ -393,8 +430,7 @@ static void ping_bypass(const struct shell *sh, uint8_t *data, size_t len, void 
 
 	for (size_t i = 0; i < len; i++) {
 		if (data[i] == ASCII_CTRL_C) {
-			k_work_cancel_delayable(&ping_ctx.work);
-			ping_cleanup(&ping_ctx);
+			(void)ping_cleanup(&ping_ctx, true);
 			break;
 		}
 	}
@@ -557,6 +593,17 @@ static int cmd_net_ping(const struct shell *sh, size_t argc, char *argv[])
 		return -ENOEXEC;
 	}
 
+	if (!atomic_cas(&ping_state, PING_STATE_IDLE, PING_STATE_RUNNING)) {
+		PR_WARNING("Ping already in progress\n");
+		return -EBUSY;
+	}
+
+	if (k_work_delayable_busy_get(&ping_ctx.work) != 0) {
+		atomic_set(&ping_state, PING_STATE_IDLE);
+		PR_WARNING("Ping already in progress\n");
+		return -EBUSY;
+	}
+
 	memset(&ping_ctx, 0, sizeof(ping_ctx));
 
 	k_work_init_delayable(&ping_ctx.work, ping_work);
@@ -579,6 +626,8 @@ static int cmd_net_ping(const struct shell *sh, size_t argc, char *argv[])
 					handle_ipv6_echo_reply);
 		if (ret < 0) {
 			PR_WARNING("Cannot initialize ICMP context for %s\n", "IPv6");
+			ping_ctx.sh = NULL;
+			atomic_set(&ping_state, PING_STATE_IDLE);
 			return -ENOEXEC;
 		}
 	} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
@@ -589,10 +638,14 @@ static int cmd_net_ping(const struct shell *sh, size_t argc, char *argv[])
 					handle_ipv4_echo_reply);
 		if (ret < 0) {
 			PR_WARNING("Cannot initialize ICMP context for %s\n", "IPv4");
+			ping_ctx.sh = NULL;
+			atomic_set(&ping_state, PING_STATE_IDLE);
 			return -ENOEXEC;
 		}
 	} else {
 		PR_WARNING("Invalid IP address\n");
+		ping_ctx.sh = NULL;
+		atomic_set(&ping_state, PING_STATE_IDLE);
 		return -ENOEXEC;
 	}
 

@@ -305,6 +305,33 @@ ZTEST(net_shell_test_suite, test_net_shell_ping)
 	expect_ping_error("net ping -I 99 192.0.2.9", "Parse error");
 }
 
+ZTEST(net_shell_test_suite, test_net_shell_ping_concurrent)
+{
+	const struct shell *sh = shell_backend_dummy_get_ptr();
+	uint8_t ctrl_c = 0x03;
+	int ret;
+
+	ret = exec_cmd("net ping -c 2 -i 500 192.0.2.9");
+	zassert_equal(ret, 0, "First ping failed (%d)", ret);
+	zassert_not_null(sh->ctx->bypass, "Expected ping bypass callback");
+
+	/* A second overlapping ping must be rejected with -EBUSY. */
+	ret = exec_cmd("net ping -c 1 192.0.2.9");
+	zassert_equal(ret, -EBUSY, "Overlapping ping was not rejected (%d)", ret);
+	zexpect_true(output_has("Ping already in progress"), "Missing busy warning");
+
+	/* Cancel the active ping via Ctrl-C bypass and verify cleanup. */
+	sh->ctx->bypass(sh, &ctrl_c, 1, sh->ctx->bypass_user_data);
+	zassert_is_null(sh->ctx->bypass, "Ping bypass callback not cleared");
+
+	/* After cleanup, a new ping session must succeed. */
+	ret = exec_cmd("net ping -c 1 -i 500 192.0.2.9");
+	zassert_equal(ret, 0, "Subsequent ping after cleanup failed (%d)", ret);
+	zassert_not_null(sh->ctx->bypass, "Expected ping bypass callback");
+	sh->ctx->bypass(sh, &ctrl_c, 1, sh->ctx->bypass_user_data);
+	zassert_is_null(sh->ctx->bypass, "Ping bypass callback not cleared");
+}
+
 ZTEST(net_shell_test_suite, test_net_shell_http_get_url_too_long)
 {
 	static char cmd[CONFIG_SHELL_CMD_BUFF_SIZE];
