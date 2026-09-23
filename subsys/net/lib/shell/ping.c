@@ -323,16 +323,23 @@ static int parse_arg(size_t *i, size_t argc, char *argv[])
 static void ping_cleanup(struct ping_context *ctx)
 {
 	(void)net_icmp_cleanup_ctx(&ctx->icmp);
-	shell_set_bypass(ctx->sh, NULL, NULL);
-	stats_print(ctx);
+	if (ctx->sh != NULL) {
+		shell_set_bypass(ctx->sh, NULL, NULL);
+		stats_print(ctx);
+		ctx->sh = NULL;
+	}
 }
 
 static void ping_done(struct ping_context *ctx)
 {
+	const struct shell *sh = ctx->sh;
+
 	k_work_cancel_delayable(&ctx->work);
 	ping_cleanup(ctx);
-	/* Dummy write to refresh the prompt. */
-	shell_fprintf(ctx->sh, SHELL_NORMAL, "");
+	if (sh != NULL) {
+		/* Dummy write to refresh the prompt. */
+		shell_fprintf(sh, SHELL_NORMAL, "");
+	}
 }
 
 static void ping_work(struct k_work *work)
@@ -557,11 +564,15 @@ static int cmd_net_ping(const struct shell *sh, size_t argc, char *argv[])
 		return -ENOEXEC;
 	}
 
+	if (ping_ctx.sh != NULL || k_work_delayable_busy_get(&ping_ctx.work) != 0) {
+		PR_WARNING("Ping already in progress\n");
+		return -EBUSY;
+	}
+
 	memset(&ping_ctx, 0, sizeof(ping_ctx));
 
 	k_work_init_delayable(&ping_ctx.work, ping_work);
 
-	ping_ctx.sh = sh;
 	ping_ctx.count = count;
 	ping_ctx.interval = interval;
 	ping_ctx.priority = priority;
@@ -600,6 +611,7 @@ static int cmd_net_ping(const struct shell *sh, size_t argc, char *argv[])
 
 	PR("PING %s\n", host);
 
+	ping_ctx.sh = sh;
 	shell_set_bypass(sh, ping_bypass, NULL);
 	k_work_reschedule(&ping_ctx.work, K_NO_WAIT);
 
