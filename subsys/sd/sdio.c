@@ -43,6 +43,7 @@ static int sdio_send_ocr(struct sd_card *card, uint32_t ocr)
 				/* Just probing card, likely not SDIO */
 				return SD_NOT_SDIO;
 			}
+			LOG_ERR("SDIO CMD5 (ocr=0x%08x) sdhc_request failed: %d", ocr, ret);
 			return ret;
 		}
 		if (ocr == 0) {
@@ -51,6 +52,10 @@ static int sdio_send_ocr(struct sd_card *card, uint32_t ocr)
 				>> SDIO_OCR_IO_NUMBER_SHIFT;
 			if ((card->num_io == 0) ||
 				((cmd.response[0] & SDIO_IO_OCR_MASK) == 0)) {
+				LOG_DBG("SDIO probe CMD5 resp invalid: 0x%08x "
+					"(num_io=%u, ocr_mask=0x%08x)",
+					cmd.response[0], card->num_io,
+					cmd.response[0] & SDIO_IO_OCR_MASK);
 				if (cmd.response[0] & SDIO_OCR_MEM_PRESENT_FLAG) {
 					/* Card is not an SDIO card */
 					return SD_NOT_SDIO;
@@ -58,6 +63,12 @@ static int sdio_send_ocr(struct sd_card *card, uint32_t ocr)
 				/* Card is not a supported SD device */
 				return -ENOTSUP;
 			}
+			if (!card->host_props.is_spi) {
+				/* Save probed OCR */
+				card->ocr = cmd.response[0U];
+			}
+			LOG_DBG("SDIO probe CMD5 resp: 0x%08x (num_io=%u, ocr_mask=0x%08x)",
+				cmd.response[0], card->num_io, cmd.response[0] & SDIO_IO_OCR_MASK);
 			/* Card has IO present, return zero to
 			 * indicate SDIO card
 			 */
@@ -72,7 +83,7 @@ static int sdio_send_ocr(struct sd_card *card, uint32_t ocr)
 	}
 	if (retries >= CONFIG_SD_OCR_RETRY_COUNT) {
 		/* OCR timed out */
-		LOG_ERR("Card never left busy state");
+		LOG_ERR("Card never left busy state (last resp: 0x%08x)", cmd.response[0]);
 		return -ETIMEDOUT;
 	}
 	LOG_DBG("SDIO responded to CMD5 after %d attempts", retries);
@@ -282,28 +293,30 @@ static int sdio_read_cccr(struct sd_card *card)
 			card->cccr_flags |= SDIO_SUPPORT_HS;
 		}
 	}
-	if (cccr_ver >= SDIO_CCCR_CCCR_REV_3_00 &&
-		(card->flags & SD_1800MV_FLAG)) {
+	if (IS_ENABLED(CONFIG_SD_UHS_PROTOCOL) && cccr_ver >= SDIO_CCCR_CCCR_REV_3_00 &&
+	    (card->flags & SD_1800MV_FLAG)) {
+		uint8_t uhs_data;
+
 		/* Read UHS properties */
-		ret = sdio_io_rw_direct(card, SDIO_IO_READ, SDIO_FUNC_NUM_0,
-			SDIO_CCCR_UHS, 0, &data);
+		ret = sdio_io_rw_direct(card, SDIO_IO_READ, SDIO_FUNC_NUM_0, SDIO_CCCR_UHS, 0,
+					&uhs_data);
 		if (ret) {
 			return ret;
 		}
 		if (sdmmc_host_uhs(&card->host_props)) {
-			if (data & SDIO_CCCR_UHS_SDR50) {
+			if (uhs_data & SDIO_CCCR_UHS_SDR50) {
 				card->cccr_flags |= SDIO_SUPPORT_SDR50;
 			}
-			if (data & SDIO_CCCR_UHS_SDR104) {
+			if (uhs_data & SDIO_CCCR_UHS_SDR104) {
 				card->cccr_flags |= SDIO_SUPPORT_SDR104;
 			}
-			if (data & SDIO_CCCR_UHS_DDR50) {
+			if (uhs_data & SDIO_CCCR_UHS_DDR50) {
 				card->cccr_flags |= SDIO_SUPPORT_DDR50;
 			}
 		}
 
 		ret = sdio_io_rw_direct(card, SDIO_IO_READ, SDIO_FUNC_NUM_0,
-			SDIO_CCCR_DRIVE_STRENGTH, 0, &data);
+					SDIO_CCCR_DRIVE_STRENGTH, 0, &data);
 		if (ret) {
 			return ret;
 		}
@@ -317,6 +330,8 @@ static int sdio_read_cccr(struct sd_card *card)
 		if (data & SDIO_CCCR_DRIVE_STRENGTH_D) {
 			card->switch_caps.sd_drv_type |= SD_DRIVER_TYPE_D;
 		}
+		LOG_DBG("SDIO CCCR UHS: 0x%02x, Drive: 0x%02x, cccr_flags: 0x%08x", uhs_data,
+			card->switch_caps.sd_drv_type, card->cccr_flags);
 	}
 	return 0;
 }
@@ -569,31 +584,65 @@ int sdio_card_init(struct sd_card *card)
 {
 	int ret;
 	uint32_t ocr_arg = 0U;
+	uint32_t host_ocr = 0U;
+	uint32_t card_ocr;
 	uint32_t cid[4] = {0};
 
-	/* Probe card with SDIO OCR CM5 */
+	/* Probe card with SDIO OCR CMD5 */
+	card->ocr = 0U;
 	ret = sdio_send_ocr(card, ocr_arg);
 	if (ret) {
 		return ret;
 	}
 	/* Card responded to CMD5, type is SDIO */
 	card->type = CARD_SDIO;
-	/* Set voltage window */
-	if (card->host_props.host_caps.vol_300_support) {
-		ocr_arg |= SD_OCR_VDD29_30FLAG;
+	/* Build host voltage window from capabilities */
+	if (card->host_props.host_caps.vol_330_support) {
+		host_ocr |= (SD_OCR_VDD32_33FLAG | SD_OCR_VDD33_34FLAG);
 	}
-	ocr_arg |= (SD_OCR_VDD32_33FLAG | SD_OCR_VDD33_34FLAG);
+	if (card->host_props.host_caps.vol_300_support) {
+		host_ocr |= SD_OCR_VDD29_30FLAG;
+	}
+	/* Intersect host and card OCR windows where both are available */
+	card_ocr = card->ocr & SDIO_IO_OCR_MASK;
+	if (host_ocr != 0U && card_ocr != 0U) {
+		ocr_arg = host_ocr & card_ocr;
+		if (ocr_arg == 0U) {
+			/* No overlap with 3.0V/3.3V host caps; fall back to probed card OCR */
+			ocr_arg = card_ocr;
+		}
+	} else if (card_ocr != 0U) {
+		/* Host does not advertise 3.0V/3.3V (e.g., fixed-1.8V bus) */
+		ocr_arg = card_ocr;
+	} else {
+		/* SPI mode (probed OCR not saved): use host capabilities */
+		ocr_arg = host_ocr;
+		if (ocr_arg == 0U) {
+			ocr_arg = SD_OCR_VDD32_33FLAG | SD_OCR_VDD33_34FLAG;
+		}
+	}
 	if (IS_ENABLED(CONFIG_SDHC_SUPPORTS_NATIVE_MODE) &&
-		card->host_props.host_caps.vol_180_support) {
+	    card->host_props.host_caps.vol_180_support) {
 		/* See if the card also supports 1.8V */
 		ocr_arg |= SD_OCR_SWITCH_18_REQ_FLAG;
 	}
+	LOG_DBG("Sending SDIO OCR: arg=0x%08x", ocr_arg);
 	ret = sdio_send_ocr(card, ocr_arg);
 	if (ret) {
 		return ret;
 	}
-	if (card->ocr & SD_OCR_SWITCH_18_ACCEPT_FLAG) {
-		LOG_DBG("Card supports 1.8V signalling");
+	LOG_DBG("SDIO OCR resp: 0x%08x", card->ocr);
+	if (card->card_voltage == SD_VOL_1_8_V || card->bus_io.signal_voltage == SD_VOL_1_8_V) {
+		/*
+		 * Per SDIO Simplified Specification Version 3.00, section 3.1.2:
+		 * If the voltage is already 1.8V, the card sets S18A to 0 in the
+		 * R4 response because no voltage switch is required.
+		 * Mark 1.8V signalling support directly.
+		 */
+		LOG_DBG("SDIO bus operating at 1.8V signalling");
+		card->flags |= SD_1800MV_FLAG;
+	} else if (card->ocr & SD_OCR_SWITCH_18_ACCEPT_FLAG) {
+		LOG_DBG("Card supports 1.8V signalling switch");
 		card->flags |= SD_1800MV_FLAG;
 	}
 	/* Check OCR voltage window */
@@ -607,12 +656,12 @@ int sdio_card_init(struct sd_card *card)
 	/* Following steps are only required when using native SD mode */
 	if (IS_ENABLED(CONFIG_SDHC_SUPPORTS_NATIVE_MODE)) {
 		/*
-		 * If card and host support 1.8V, perform voltage switch sequence now.
-		 * note that we skip this switch if the UHS protocol is not enabled.
+		 * If card and host support 1.8V and the bus is not already at 1.8V,
+		 * perform voltage switch sequence now (CMD11).
+		 * Per SDIO spec section 3.1.2, skip CMD11 if already at 1.8V.
 		 */
-		if (IS_ENABLED(CONFIG_SD_UHS_PROTOCOL) &&
-		    (card->flags & SD_1800MV_FLAG) &&
-		    (!card->host_props.is_spi) &&
+		if (IS_ENABLED(CONFIG_SD_UHS_PROTOCOL) && (card->flags & SD_1800MV_FLAG) &&
+		    (card->ocr & SD_OCR_SWITCH_18_ACCEPT_FLAG) && (!card->host_props.is_spi) &&
 		    (card->host_props.host_caps.vol_180_support) &&
 		    (card->bus_io.signal_voltage != SD_VOL_1_8_V)) {
 			ret = sdmmc_switch_voltage(card);
@@ -627,11 +676,11 @@ int sdio_card_init(struct sd_card *card)
 				card->status = CARD_ERROR;
 				return SD_RESTART;
 			}
-		} else if (IS_ENABLED(CONFIG_SD_UHS_PROTOCOL) &&
-			   (card->flags & SD_1800MV_FLAG) &&
+		} else if (IS_ENABLED(CONFIG_SD_UHS_PROTOCOL) && (card->flags & SD_1800MV_FLAG) &&
 			   (!card->host_props.is_spi) &&
 			   (card->host_props.host_caps.vol_180_support) &&
-			   (card->bus_io.signal_voltage == SD_VOL_1_8_V)) {
+			   (card->bus_io.signal_voltage == SD_VOL_1_8_V ||
+			    card->card_voltage == SD_VOL_1_8_V)) {
 			LOG_DBG("Skipping CMD11 voltage switch: bus already at 1.8V");
 		}
 		if ((card->flags & SD_MEM_PRESENT_FLAG) &&
