@@ -29,6 +29,27 @@ properties:
       Baud rate for overdrive speed reset/presence detection. The default value
       of 115200 provides timing of t_RSTL=52.1us, t_slot=86.8us.
 
+  overdrive-reset-byte:
+    type: int
+    default: 0xE0
+    description: |
+      UART byte transmitted for an overdrive speed reset pulse.
+
+  pre-reset-recovery-us:
+    type: int
+    default: 0
+    description: |
+      Recovery time in microseconds prior to the reset pulse. Referred to
+      as "t_REC prior to reset" in ADI DS2489 1-Wire datasheet.
+
+  slot-recovery-us:
+    type: int
+    default: 0
+    description: |
+      Recovery time in microseconds after each 1-Wire UART slot byte
+      (reset/presence pulse or read/write bit slot) is received. Referred to
+      as t_REC in ADI DS2489 1-Wire datasheets.
+
 examples:
   - |
     /* Basic Example */

@@ -69,6 +69,22 @@
 			};
 		};
 
+		test_uart_od: uart@55557777 {
+			compatible = "vnd,serial";
+			reg = <0x55557777 0x1000>;
+
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			test_uart_w1_serial_od: w1-serial-od {
+				compatible = "zephyr,w1-serial";
+				overdrive-reset-byte = <0xc0>;
+				pre-reset-recovery-us = <100>;
+				slot-recovery-us = <5>;
+			};
+		};
+
 		test_gpio: gpio@deadbeef {
 			compatible = "vnd,gpio";
 			reg = <0xdeadbeef 0x1000>;

@@ -239,7 +239,11 @@ static int match_rom(const struct device *dev, const struct w1_peripheral_config
 	int ret;
 	uint8_t cmd;
 
-	if (!config->overdrive) {
+	if (config->overdrive_only) {
+		if (w1_configure(dev, W1_SETTING_SPEED, 1) < 0) {
+			return -EIO;
+		}
+	} else if (!config->overdrive) {
 		if (w1_configure(dev, W1_SETTING_SPEED, 0) < 0) {
 			return -EIO;
 		}
@@ -253,7 +257,8 @@ static int match_rom(const struct device *dev, const struct w1_peripheral_config
 		return ret;
 	}
 
-	cmd = config->overdrive ? W1_CMD_OVERDRIVE_MATCH_ROM : W1_CMD_MATCH_ROM;
+	cmd = (config->overdrive && !config->overdrive_only) ? W1_CMD_OVERDRIVE_MATCH_ROM
+							     : W1_CMD_MATCH_ROM;
 	ret = w1_write_byte(dev, cmd);
 	if (ret < 0) {
 		return ret;
@@ -263,7 +268,7 @@ static int match_rom(const struct device *dev, const struct w1_peripheral_config
 		return ret;
 	}
 
-	if (config->overdrive) {
+	if (config->overdrive && !config->overdrive_only) {
 		if (w1_configure(dev, W1_SETTING_SPEED, 1) < 0) {
 			return -EIO;
 		}
@@ -307,7 +312,11 @@ static int skip_rom(const struct device *dev, const struct w1_peripheral_config 
 	int ret;
 	uint8_t cmd;
 
-	if (!config->overdrive) {
+	if (config->overdrive_only) {
+		if (w1_configure(dev, W1_SETTING_SPEED, 1) < 0) {
+			return -EIO;
+		}
+	} else if (!config->overdrive) {
 		if (w1_configure(dev, W1_SETTING_SPEED, 0) < 0) {
 			return -EIO;
 		}
@@ -321,13 +330,14 @@ static int skip_rom(const struct device *dev, const struct w1_peripheral_config 
 		return ret;
 	}
 
-	cmd = config->overdrive ? W1_CMD_OVERDRIVE_SKIP_ROM : W1_CMD_SKIP_ROM;
+	cmd = (config->overdrive && !config->overdrive_only) ? W1_CMD_OVERDRIVE_SKIP_ROM
+							     : W1_CMD_SKIP_ROM;
 	ret = w1_write_byte(dev, cmd);
 	if (ret < 0) {
 		return ret;
 	}
 
-	if (config->overdrive) {
+	if (config->overdrive && !config->overdrive_only) {
 		if (w1_configure(dev, W1_SETTING_SPEED, 1) < 0) {
 			return -EIO;
 		}
