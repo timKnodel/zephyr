@@ -39,12 +39,6 @@ LOG_MODULE_REGISTER(w1_serial, CONFIG_W1_LOG_LEVEL);
 #define W1_SERIAL_STD_RESET_BAUD 9600u
 #define W1_SERIAL_STD_DATA_BAUD  115200u
 
-/*
- * Overdrive speed signal parameters:
- * Unlike standard speed, RST and DATA timing defined in Devicetree
- */
-#define W1_SERIAL_OD_RESET_BYTE 0xE0
-
 struct w1_serial_config {
 	/** w1 controller config, common to all drivers */
 	struct w1_controller_config controller_config;
@@ -54,6 +48,12 @@ struct w1_serial_config {
 	uint32_t od_data_baud;
 	/** Baud rate for overdrive speed reset/presence detection */
 	uint32_t od_reset_baud;
+	/** UART byte transmitted for an overdrive speed reset pulse */
+	uint8_t od_reset_byte;
+	/** Recovery delay (us) before transmitting reset pulse */
+	uint32_t pre_reset_recovery_us;
+	/** Inter-slot recovery delay (us) after each bit slot byte is received */
+	uint32_t slot_recovery_us;
 };
 
 struct w1_serial_data {
@@ -89,6 +89,14 @@ static int serial_tx_rx(const struct device *dev, const uint8_t *tx_data, uint8_
 		do {
 			ret = uart_poll_in(cfg->uart_dev, &rx_data[i]);
 		} while (ret != 0 && !sys_timepoint_expired(end));
+
+		if (ret != 0) {
+			return ret;
+		}
+
+		if (cfg->slot_recovery_us > 0U) {
+			k_busy_wait(cfg->slot_recovery_us);
+		}
 	}
 
 	return ret;
@@ -132,7 +140,7 @@ static int w1_serial_reset_bus(const struct device *dev)
 	const struct w1_serial_config *cfg = dev->config;
 	struct w1_serial_data *data = dev->data;
 	const uint8_t reset_byte_tx =
-		data->overdrive_active ? W1_SERIAL_OD_RESET_BYTE : W1_SERIAL_STD_RESET_BYTE;
+		data->overdrive_active ? cfg->od_reset_byte : W1_SERIAL_STD_RESET_BYTE;
 	uint8_t reset_byte_rx = 0;
 	/* reset uses 115200/9600=12 slower baudrate,
 	 * adjust timeout accordingly, also valid for overdrive speed.
@@ -144,6 +152,10 @@ static int w1_serial_reset_bus(const struct device *dev)
 	if (uart_configure(cfg->uart_dev, &data->uart_cfg) != 0) {
 		LOG_ERR("Failed set baud rate for reset pulse");
 		return -EIO;
+	}
+
+	if (cfg->pre_reset_recovery_us > 0U) {
+		k_usleep(cfg->pre_reset_recovery_us);
 	}
 
 	if (serial_tx_rx(dev, &reset_byte_tx, &reset_byte_rx, 1, reset_timeout) < 0) {
@@ -242,6 +254,8 @@ static int w1_serial_init(const struct device *dev)
 	const struct w1_serial_config *cfg = dev->config;
 	struct w1_serial_data *data = dev->data;
 
+	k_mutex_init(&data->controller_data.bus_lock);
+
 	if (!device_is_ready(cfg->uart_dev)) {
 		LOG_ERR_DEVICE_NOT_READY(cfg->uart_dev);
 		return -ENODEV;
@@ -280,6 +294,9 @@ static DEVICE_API(w1, w1_serial_driver_api) = {
 		.controller_config.peripheral_count = W1_INST_PERIPHERAL_COUNT(inst),              \
 		.od_data_baud = DT_INST_PROP(inst, overdrive_data_baud),                           \
 		.od_reset_baud = DT_INST_PROP(inst, overdrive_reset_baud),                         \
+		.od_reset_byte = DT_INST_PROP(inst, overdrive_reset_byte),                         \
+		.pre_reset_recovery_us = DT_INST_PROP(inst, pre_reset_recovery_us),                \
+		.slot_recovery_us = DT_INST_PROP(inst, slot_recovery_us),                          \
 	};                                                                                         \
 	static struct w1_serial_data w1_serial_data_##inst = {};                                   \
 	DEVICE_DT_INST_DEFINE(inst, &w1_serial_init, NULL, &w1_serial_data_##inst,                 \

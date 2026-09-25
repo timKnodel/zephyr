@@ -253,7 +253,8 @@ static int match_rom(const struct device *dev, const struct w1_peripheral_config
 		return ret;
 	}
 
-	cmd = config->overdrive ? W1_CMD_OVERDRIVE_MATCH_ROM : W1_CMD_MATCH_ROM;
+	cmd = (config->overdrive && !config->overdrive_only) ? W1_CMD_OVERDRIVE_MATCH_ROM
+							     : W1_CMD_MATCH_ROM;
 	ret = w1_write_byte(dev, cmd);
 	if (ret < 0) {
 		return ret;
@@ -321,7 +322,8 @@ static int skip_rom(const struct device *dev, const struct w1_peripheral_config 
 		return ret;
 	}
 
-	cmd = config->overdrive ? W1_CMD_OVERDRIVE_SKIP_ROM : W1_CMD_SKIP_ROM;
+	cmd = (config->overdrive && !config->overdrive_only) ? W1_CMD_OVERDRIVE_SKIP_ROM
+							     : W1_CMD_SKIP_ROM;
 	ret = w1_write_byte(dev, cmd);
 	if (ret < 0) {
 		return ret;

@@ -574,8 +574,10 @@ struct w1_peripheral_config {
 	struct w1_rom rom;
 	/** overdrive speed is used if set to 1. */
 	uint32_t overdrive : 1;
+	/** peripheral operates exclusively at overdrive speed if set to 1. */
+	uint32_t overdrive_only: 1;
 	/** @cond INTERNAL_HIDDEN */
-	uint32_t res : 31;
+	uint32_t res: 30;
 	/** @endcond */
 };
 
