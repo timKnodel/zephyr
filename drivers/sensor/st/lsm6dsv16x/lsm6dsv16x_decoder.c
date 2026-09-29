@@ -184,8 +184,11 @@ static int lsm6dsv16x_decoder_get_frame_count(const uint8_t *buffer,
 	if (!header->is_fifo) {
 		uint8_t channel_request = lsm6dsv16x_encode_channel(chan_spec.chan_type);
 
-		if (channel_request == 0 ||
-		    (rdata->channels & channel_request) != channel_request) {
+		if (channel_request == 0) {
+			return -ENOTSUP;
+		}
+
+		if ((rdata->channels & channel_request) != channel_request) {
 			return -ENODATA;
 		}
 
@@ -306,11 +309,13 @@ static int lsm6dsv16x_decoder_get_frame_count(const uint8_t *buffer,
 #endif /* CONFIG_LSM6DSV16X_SENSORHUB */
 	default:
 		*frame_count = 0;
-		break;
+		return -ENOTSUP;
 	}
+
+	return (*frame_count > 0) ? 0 : -ENODATA;
 #endif
 
-	return 0;
+	return -ENOTSUP;
 }
 
 #ifdef CONFIG_LSM6DSV16X_STREAM
@@ -830,7 +835,9 @@ static int lsm6dsv16x_decoder_get_size_info(struct sensor_chan_spec chan_spec, s
 	case SENSOR_CHAN_GYRO_X:
 	case SENSOR_CHAN_GYRO_Y:
 	case SENSOR_CHAN_GYRO_Z:
+#if defined(CONFIG_LSM6DSV16X_ENABLE_TEMP)
 	case SENSOR_CHAN_DIE_TEMP:
+#endif
 		*base_size = sizeof(struct sensor_q31_data);
 		*frame_size = sizeof(struct sensor_q31_sample_data);
 		return 0;
