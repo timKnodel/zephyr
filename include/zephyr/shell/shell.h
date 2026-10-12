@@ -1539,6 +1539,16 @@ void shell_set_bypass(const struct shell *sh, shell_bypass_cb_t bypass, void *us
 bool shell_ready(const struct shell *sh);
 
 /**
+ * @brief Hook called on shell input activity across any backend.
+ *
+ * Invoked in the shell thread context whenever user interaction
+ * or input data is received on any active shell backend.
+ *
+ * @param sh Pointer to the shell instance.
+ */
+void shell_activity_notify(const struct shell *sh);
+
+/**
  * @brief Allow application to control text insert mode.
  * Value is modified atomically and the previous value is returned.
  *

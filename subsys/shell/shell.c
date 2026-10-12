@@ -931,6 +931,11 @@ static void root_partial_autocomplete(const struct shell *sh,
 	}
 }
 
+__weak void shell_activity_notify(const struct shell *sh)
+{
+	ARG_UNUSED(sh);
+}
+
 static int exec_cmd(const struct shell *sh, size_t argc, const char **argv, size_t cmd_lvl,
 		    const struct shell_static_entry *help_entry)
 {
@@ -994,6 +999,8 @@ static int exec_cmd(const struct shell *sh, size_t argc, const char **argv, size
 		z_shell_lock(sh);
 		z_flag_cmd_ctx_set(sh, false);
 	}
+
+	shell_activity_notify(sh);
 
 	return ret_val;
 }
@@ -2054,6 +2061,7 @@ void shell_process(const struct shell *sh)
 		break;
 
 	case SHELL_STATE_ACTIVE:
+		shell_activity_notify(sh);
 		state_collect(sh);
 		break;
 	default:
