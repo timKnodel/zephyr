@@ -17,3 +17,15 @@ properties:
 
   reg:
     required: true
+
+  reg-io-width:
+    type: int
+    default: 1
+    enum:
+      - 1
+      - 4
+    description: |
+      The size (in bytes) of the IO accesses that should be performed on the
+      register region. Default is 1 byte (memcpy/memset). Set to 4 for
+      peripheral buses (such as APB) that require 32-bit word-aligned accesses.
+      The reg base address and size must be aligned to reg-io-width.

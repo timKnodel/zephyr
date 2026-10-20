@@ -1,0 +1,26 @@
+/*
+ * Copyright (c) 2026 Google LLC
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <common/mem.h>
+
+/ {
+	aliases {
+		retainedmemtestdevice = &retainedmem0;
+	};
+
+	retainedmem0: retainedmem@2000ffe0 {
+		compatible = "zephyr,retained-reg";
+		reg = <0x2000ffe0 0x20>;
+		reg-io-width = <4>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		status = "okay";
+	};
+};
+
+&sram0 {
+	reg = <0x20000000 DT_SIZE_K(60)>;
+};

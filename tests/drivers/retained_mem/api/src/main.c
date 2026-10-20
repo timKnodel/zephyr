@@ -55,6 +55,31 @@ ZTEST(retained_mem_api, test_read_write)
 	zassert_equal(rc, 0, "Return code should be success");
 
 	zassert_mem_equal(data, buffer, sizeof(data), "Expected written data to match");
+
+#if !CONFIG_RETAINED_MEM_SIZE_LIMITED
+	/* Verify unaligned partial-word read-modify-write preserves neighboring bytes */
+	static const uint8_t partial_update[5] = {0x11, 0x22, 0x33, 0x44, 0x55};
+	uint8_t expected[sizeof(data)];
+
+	memcpy(expected, data, sizeof(data));
+	memcpy(&expected[1], partial_update, sizeof(partial_update));
+
+	rc = retained_mem_write(retained_mem_test_device, 1, partial_update,
+				sizeof(partial_update));
+	zassert_equal(rc, 0, "Partial unaligned write should succeed");
+
+	memset(buffer, 0, sizeof(buffer));
+	rc = retained_mem_read(retained_mem_test_device, 0, buffer, sizeof(buffer));
+	zassert_equal(rc, 0, "Read after partial write should succeed");
+	zassert_mem_equal(expected, buffer, sizeof(expected),
+			  "Partial unaligned write corrupted neighboring bytes");
+
+	memset(buffer, 0, sizeof(buffer));
+	rc = retained_mem_read(retained_mem_test_device, 1, buffer, sizeof(partial_update));
+	zassert_equal(rc, 0, "Partial unaligned read should succeed");
+	zassert_mem_equal(partial_update, buffer, sizeof(partial_update),
+			  "Partial unaligned read did not match");
+#endif
 }
 
 ZTEST(retained_mem_api, test_size)

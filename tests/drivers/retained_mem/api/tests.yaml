@@ -55,3 +55,11 @@ tests:
     tags:
       - drivers
       - retained_mem
+  drivers.retained_mem.api.reg_word:
+    platform_allow:
+      - qemu_cortex_m3
+    extra_args:
+      - FILE_SUFFIX="reg_word"
+    tags:
+      - drivers
+      - retained_mem

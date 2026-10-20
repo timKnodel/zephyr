@@ -12,6 +12,8 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/retained_mem.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/barrier.h>
+#include <zephyr/sys/sys_io.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/logging/log.h>
 
@@ -26,6 +28,7 @@ struct zephyr_retained_mem_reg_data {
 struct zephyr_retained_mem_reg_config {
 	uint8_t *address;
 	size_t size;
+	uint8_t reg_width;
 };
 
 static inline void zephyr_retained_mem_reg_lock_take(const struct device *dev)
@@ -75,7 +78,19 @@ static int zephyr_retained_mem_reg_read(const struct device *dev, off_t offset, 
 
 	zephyr_retained_mem_reg_lock_take(dev);
 
-	memcpy(buffer, (config->address + offset), size);
+	if (config->reg_width == sizeof(uint32_t)) {
+		for (size_t i = 0; i < size;) {
+			size_t word_off = ROUND_DOWN((size_t)offset + i, sizeof(uint32_t));
+			size_t byte_off = ((size_t)offset + i) % sizeof(uint32_t);
+			size_t chunk = MIN(size - i, sizeof(uint32_t) - byte_off);
+			uint32_t word = sys_read32((mem_addr_t)config->address + word_off);
+
+			memcpy(&buffer[i], (const uint8_t *)&word + byte_off, chunk);
+			i += chunk;
+		}
+	} else {
+		memcpy(buffer, (config->address + offset), size);
+	}
 
 	zephyr_retained_mem_reg_lock_release(dev);
 
@@ -89,7 +104,22 @@ static int zephyr_retained_mem_reg_write(const struct device *dev, off_t offset,
 
 	zephyr_retained_mem_reg_lock_take(dev);
 
-	memcpy((config->address + offset), buffer, size);
+	if (config->reg_width == sizeof(uint32_t)) {
+		for (size_t i = 0; i < size;) {
+			size_t word_off = ROUND_DOWN((size_t)offset + i, sizeof(uint32_t));
+			size_t byte_off = ((size_t)offset + i) % sizeof(uint32_t);
+			size_t chunk = MIN(size - i, sizeof(uint32_t) - byte_off);
+			mem_addr_t reg_addr = (mem_addr_t)config->address + word_off;
+			uint32_t word = (chunk < sizeof(uint32_t)) ? sys_read32(reg_addr) : 0U;
+
+			memcpy((uint8_t *)&word + byte_off, &buffer[i], chunk);
+			sys_write32(word, reg_addr);
+			i += chunk;
+		}
+		barrier_dsync_fence_full();
+	} else {
+		memcpy((config->address + offset), buffer, size);
+	}
 
 	zephyr_retained_mem_reg_lock_release(dev);
 
@@ -102,7 +132,14 @@ static int zephyr_retained_mem_reg_clear(const struct device *dev)
 
 	zephyr_retained_mem_reg_lock_take(dev);
 
-	memset(config->address, 0, config->size);
+	if (config->reg_width == sizeof(uint32_t)) {
+		for (size_t i = 0; i < config->size; i += sizeof(uint32_t)) {
+			sys_write32(0U, (mem_addr_t)config->address + i);
+		}
+		barrier_dsync_fence_full();
+	} else {
+		memset(config->address, 0, config->size);
+	}
 
 	zephyr_retained_mem_reg_lock_release(dev);
 
@@ -116,20 +153,23 @@ static DEVICE_API(retained_mem, zephyr_retained_mem_reg_api) = {
 	.clear = zephyr_retained_mem_reg_clear,
 };
 
-#define ZEPHYR_RETAINED_MEM_REG_DEVICE(inst)							\
-	static struct zephyr_retained_mem_reg_data zephyr_retained_mem_reg_data_##inst;		\
-	static const struct zephyr_retained_mem_reg_config					\
-			zephyr_retained_mem_reg_config_##inst = {				\
-		.address = (uint8_t *)DT_INST_REG_ADDR(inst),					\
-		.size = DT_INST_REG_SIZE(inst),							\
-	};											\
-	DEVICE_DT_INST_DEFINE(inst,								\
-			      &zephyr_retained_mem_reg_init,					\
-			      NULL,								\
-			      &zephyr_retained_mem_reg_data_##inst,				\
-			      &zephyr_retained_mem_reg_config_##inst,				\
-			      POST_KERNEL,							\
-			      CONFIG_RETAINED_MEM_INIT_PRIORITY,				\
-			      &zephyr_retained_mem_reg_api);
+#define ZEPHYR_RETAINED_MEM_REG_DEVICE(inst)                                                       \
+	BUILD_ASSERT((DT_INST_PROP(inst, reg_io_width) != sizeof(uint32_t)) ||                     \
+			     ((DT_INST_REG_ADDR(inst) % sizeof(uint32_t)) == 0),                   \
+		     "Retained register address must be 32-bit word-aligned");                     \
+	BUILD_ASSERT((DT_INST_PROP(inst, reg_io_width) != sizeof(uint32_t)) ||                     \
+			     ((DT_INST_REG_SIZE(inst) % sizeof(uint32_t)) == 0),                   \
+		     "Retained register size must be a multiple of 32-bit words");                 \
+	static struct zephyr_retained_mem_reg_data zephyr_retained_mem_reg_data_##inst;            \
+	static const struct zephyr_retained_mem_reg_config zephyr_retained_mem_reg_config_##inst = \
+		{                                                                                  \
+			.address = (uint8_t *)DT_INST_REG_ADDR(inst),                              \
+			.size = DT_INST_REG_SIZE(inst),                                            \
+			.reg_width = DT_INST_PROP(inst, reg_io_width),                             \
+	};                                                                                         \
+	DEVICE_DT_INST_DEFINE(inst, &zephyr_retained_mem_reg_init, NULL,                           \
+			      &zephyr_retained_mem_reg_data_##inst,                                \
+			      &zephyr_retained_mem_reg_config_##inst, POST_KERNEL,                 \
+			      CONFIG_RETAINED_MEM_INIT_PRIORITY, &zephyr_retained_mem_reg_api);
 
 DT_INST_FOREACH_STATUS_OKAY(ZEPHYR_RETAINED_MEM_REG_DEVICE)
