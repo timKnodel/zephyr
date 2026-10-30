@@ -76,6 +76,7 @@ typedef enum {
 
 static size_t clock_frequencies(struct usbd_class_data *const c_data,
 				const uint8_t id, const uint32_t **frequencies);
+static bool clock_has_validity_control(struct usbd_class_data *const c_data, const uint8_t id);
 
 /* UAC2 device runtime data */
 struct uac2_ctx {
@@ -570,6 +571,24 @@ static uint32_t find_closest(const uint32_t input, const uint32_t *values,
 	}
 }
 
+/* Table 5-2: 1-byte Control CUR Parameter Block */
+static struct net_buf *layout1_cur_response(struct usbd_class_data *const c_data, uint16_t length,
+					    const uint8_t value)
+{
+	struct net_buf *buf;
+
+	length = MIN(length, 1);
+	buf = usbd_ep_ctrl_data_in_alloc(usbd_class_get_ctx(c_data), length);
+	if (buf == NULL) {
+		return NULL;
+	}
+
+	/* bCUR */
+	net_buf_add_mem(buf, &value, length);
+
+	return buf;
+}
+
 /* Table 5-6: 4-byte Control CUR Parameter Block */
 static struct net_buf *layout3_cur_response(struct usbd_class_data *const c_data,
 					    uint16_t length, const uint32_t value)
@@ -695,6 +714,12 @@ static struct net_buf *get_clock_source_request(struct usbd_class_data *const c_
 		} else if (CONTROL_ATTRIBUTE(setup) == RANGE) {
 			return layout3_range_response(c_data, setup->wLength, frequencies,
 						      frequencies, NULL, count);
+		}
+	} else if (CONTROL_SELECTOR(setup) == CS_CLOCK_VALID_CONTROL) {
+		if ((CONTROL_ATTRIBUTE(setup) == CUR) &&
+		    clock_has_validity_control(c_data, clock_id)) {
+			/* 5.2.5.1.2 Clock Validity Control: boolean bCUR = 1 (valid) */
+			return layout1_cur_response(c_data, setup->wLength, 1U);
 		}
 	} else {
 		LOG_DBG("Unhandled clock control selector 0x%02x",
@@ -1100,4 +1125,28 @@ DT_INST_FOREACH_STATUS_OKAY(SELECT_FREQUENCY_TABLE)
 	}
 
 	return count;
+}
+
+static bool clock_has_validity_control(struct usbd_class_data *const c_data, const uint8_t id)
+{
+	const struct device *dev = usbd_class_get_private(c_data);
+	bool has_ctrl = false;
+
+#define CHECK_CLOCK_VALIDITY(node)                                                                 \
+	IF_ENABLED(DT_NODE_HAS_COMPAT(node, zephyr_uac2_clock_source), (	\
+		((id == ENTITY_ID(node)) &&					\
+		 DT_NODE_HAS_PROP(node, validity_control)) ||			\
+	))
+
+#define CHECK_INST_CLOCK_VALIDITY(i)                                                               \
+	if (dev == DEVICE_DT_GET(DT_DRV_INST(i))) {                                                \
+		has_ctrl = DT_INST_FOREACH_CHILD(i, CHECK_CLOCK_VALIDITY) false;                   \
+	}
+
+	DT_INST_FOREACH_STATUS_OKAY(CHECK_INST_CLOCK_VALIDITY)
+
+#undef CHECK_INST_CLOCK_VALIDITY
+#undef CHECK_CLOCK_VALIDITY
+
+	return has_ctrl;
 }

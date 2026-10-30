@@ -5,8 +5,12 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(uac2)
 
 zephyr_library_include_directories(
+  ${ZEPHYR_BASE}/subsys/usb/device_next
   ${ZEPHYR_BASE}/subsys/usb/device_next/class
 )
 
-FILE(GLOB app_sources src/*.c)
-target_sources(app PRIVATE ${app_sources})
+if(CONFIG_USBD_AUDIO2_CLASS)
+  target_sources(app PRIVATE src/uac2_ctrl.c)
+else()
+  target_sources(app PRIVATE src/uac2_desc.c)
+endif()
