@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <zephyr/init.h>
+#include <zephyr/kernel.h>
 #include <zephyr/drivers/timer/system_timer.h>
 #include <zephyr/sys/clock.h>
 #include <zephyr/irq.h>
@@ -20,6 +21,7 @@ const int32_t z_sys_timer_irq_for_test = UTIL_CAT(XCHAL_TIMER,
 #endif
 
 static uint32_t ccount_compensation;
+static bool timer_stopped[CONFIG_MP_MAX_NUM_CPUS];
 #ifdef CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK
 static uint32_t ccount_pre_idle;
 static uint64_t lptim_pre_idle;
@@ -73,6 +75,14 @@ static inline uint32_t timer_driver_cycle_get(void)
 static inline void timer_driver_set_compare(uint64_t cycles)
 {
 	set_ccompare((uint32_t)cycles - ccount_comp());
+	if (IS_ENABLED(CONFIG_SYSTEM_CLOCK_SLOPPY_IDLE)) {
+		unsigned int cpu = arch_curr_cpu()->id;
+
+		if (timer_stopped[cpu]) {
+			timer_stopped[cpu] = false;
+			irq_enable(TIMER_IRQ);
+		}
+	}
 }
 
 #include "system_timer_generic.h"
@@ -101,13 +111,39 @@ void smp_timer_init(void)
 }
 #endif
 
+void sys_clock_no_timeout(void)
+{
+	__ASSERT(sys_clock_is_locked(), "system clock lock not held");
+
+	if (!IS_ENABLED(CONFIG_TICKLESS_KERNEL)) {
+		/* The interrupt masked below is the periodic tick there, and
+		 * sys_clock_set_timeout() would not bring it back.
+		 */
+		return;
+	}
+
+	/*
+	 * Nothing pending: mask TIMER_IRQ so the Xtensa core stays in waiti
+	 * (PWaitMode) instead of waking every counter half-period to service
+	 * CCOUNT wraps. CCOUNT keeps running so cycle getters continue to
+	 * work; sys_clock_idle_exit() and the next arm both re-enable
+	 * TIMER_IRQ.
+	 */
+	irq_disable(TIMER_IRQ);
+	timer_stopped[arch_curr_cpu()->id] = true;
+}
+
 #ifdef CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK
 void sys_clock_idle_enter(uint32_t ticks)
 {
-	/* Arm the comparator for the wakeup, then hand off to the low-power
-	 * timer that keeps time while CCOUNT is stalled.
-	 */
-	sys_clock_set_timeout(ticks, false);
+	if (ticks == SYS_CLOCK_IDLE_FOREVER) {
+		sys_clock_no_timeout();
+	} else {
+		/* Arm the comparator for the wakeup, then hand off to the low-power
+		 * timer that keeps time while CCOUNT is stalled.
+		 */
+		sys_clock_set_timeout(ticks, false);
+	}
 
 	/* ticks may be SYS_CLOCK_IDLE_FOREVER, which would overflow the conversion.
 	 * The core has already clamped what it armed above, so clamp this the
@@ -120,9 +156,25 @@ void sys_clock_idle_enter(uint32_t ticks)
 	ccount_pre_idle = ccount();
 	timeout_idle = true;
 }
+#endif /* CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK */
 
 void sys_clock_idle_exit(void)
 {
+	if (IS_ENABLED(CONFIG_SYSTEM_CLOCK_SLOPPY_IDLE)) {
+		k_spinlock_key_t key = sys_clock_lock();
+		unsigned int cpu = arch_curr_cpu()->id;
+
+		if (timer_stopped[cpu]) {
+			timer_stopped[cpu] = false;
+			set_ccompare(ccount_raw() - 1);
+			irq_enable(TIMER_IRQ);
+			timer_core_announce_from(key);
+		} else {
+			sys_clock_unlock(key);
+		}
+	}
+
+#ifdef CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK
 	if (!timeout_idle) {
 		return;
 	}
@@ -151,8 +203,8 @@ void sys_clock_idle_exit(void)
 	timeout_idle = false;
 
 	timer_core_announce_cycles64_from(key, missed_cycles);
-}
 #endif /* CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK */
+}
 
 static int sys_clock_driver_init(void)
 {
