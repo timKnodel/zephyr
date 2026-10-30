@@ -6,3 +6,13 @@ tests:
       - qemu_cortex_m3
     integration_platforms:
       - native_sim
+  usb.uac2.control:
+    tags: usb
+    extra_args:
+      - CONF_FILE=prj_ctrl.conf
+      - DTC_OVERLAY_FILE=ctrl.overlay
+    platform_allow:
+      - native_sim
+      - qemu_cortex_m3
+    integration_platforms:
+      - native_sim
