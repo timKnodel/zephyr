@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <zephyr/init.h>
+#include <zephyr/kernel.h>
 #include <zephyr/drivers/timer/system_timer.h>
 #include <zephyr/sys/clock.h>
 #include <zephyr/irq.h>
@@ -20,6 +21,7 @@ const int32_t z_sys_timer_irq_for_test = UTIL_CAT(XCHAL_TIMER,
 #endif
 
 static uint32_t ccount_compensation;
+static bool timer_stopped[CONFIG_MP_MAX_NUM_CPUS];
 #ifdef CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK
 static uint32_t ccount_pre_idle;
 static uint64_t lptim_pre_idle;
@@ -73,6 +75,15 @@ static inline uint32_t timer_driver_cycle_get(void)
 static inline void timer_driver_set_compare(uint64_t cycles)
 {
 	set_ccompare((uint32_t)cycles - ccount_comp());
+	if (IS_ENABLED(CONFIG_SYSTEM_CLOCK_SLOPPY_IDLE)) {
+		unsigned int cpu = arch_curr_cpu()->id;
+
+		if (timer_stopped[cpu]) {
+			timer_stopped[cpu] = false;
+			__asm__ volatile("esync");
+			irq_enable(TIMER_IRQ);
+		}
+	}
 }
 
 #include "system_timer_generic.h"
@@ -101,13 +112,44 @@ void smp_timer_init(void)
 }
 #endif
 
+void sys_clock_no_timeout(void)
+{
+	__ASSERT(sys_clock_is_locked(), "system clock lock not held");
+
+	if (!IS_ENABLED(CONFIG_TICKLESS_KERNEL)) {
+		/* The interrupt masked below is the periodic tick there, and
+		 * sys_clock_set_timeout() would not bring it back.
+		 */
+		return;
+	}
+
+	if (!IS_ENABLED(CONFIG_SYSTEM_CLOCK_SLOPPY_IDLE)) {
+		sys_clock_set_timeout(SYS_CLOCK_IDLE_FOREVER, false);
+		return;
+	}
+
+	/*
+	 * Nothing pending: mask TIMER_IRQ so the Xtensa core stays in waiti
+	 * (PWaitMode) instead of waking every counter half-period to service
+	 * CCOUNT wraps. CCOUNT keeps running so cycle getters continue to
+	 * work; sys_clock_idle_exit() and the next arm both re-enable
+	 * TIMER_IRQ.
+	 */
+	irq_disable(TIMER_IRQ);
+	timer_stopped[arch_curr_cpu()->id] = true;
+}
+
 #ifdef CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK
 void sys_clock_idle_enter(uint32_t ticks)
 {
-	/* Arm the comparator for the wakeup, then hand off to the low-power
-	 * timer that keeps time while CCOUNT is stalled.
-	 */
-	sys_clock_set_timeout(ticks, false);
+	if (IS_ENABLED(CONFIG_SYSTEM_CLOCK_SLOPPY_IDLE) && ticks == SYS_CLOCK_IDLE_FOREVER) {
+		sys_clock_no_timeout();
+	} else {
+		/* Arm the comparator for the wakeup, then hand off to the low-power
+		 * timer that keeps time while CCOUNT is stalled.
+		 */
+		sys_clock_set_timeout(ticks, false);
+	}
 
 	/* ticks may be SYS_CLOCK_IDLE_FOREVER, which would overflow the conversion.
 	 * The core has already clamped what it armed above, so clamp this the
@@ -120,39 +162,72 @@ void sys_clock_idle_enter(uint32_t ticks)
 	ccount_pre_idle = ccount();
 	timeout_idle = true;
 }
+#endif /* CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK */
 
+#if defined(CONFIG_SYSTEM_CLOCK_SLOPPY_IDLE) || defined(CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK)
 void sys_clock_idle_exit(void)
 {
-	if (!timeout_idle) {
+	k_spinlock_key_t key = sys_clock_lock();
+	bool was_stopped = false;
+
+	if (IS_ENABLED(CONFIG_SYSTEM_CLOCK_SLOPPY_IDLE)) {
+		unsigned int cpu = arch_curr_cpu()->id;
+
+		if (timer_stopped[cpu]) {
+			timer_stopped[cpu] = false;
+			set_ccompare(ccount_raw() - 1);
+			__asm__ volatile("esync");
+			irq_enable(TIMER_IRQ);
+			was_stopped = true;
+		}
+	}
+
+#ifdef CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK
+	if (timeout_idle) {
+		uint64_t lptim_now = z_xtensa_lptim_hook_on_lpm_exit();
+		uint32_t ccount_diff = (uint32_t)ccount() - ccount_pre_idle;
+		uint64_t lptim_diff = lptim_now - lptim_pre_idle;
+		uint64_t expected_cycles = (lptim_diff * sys_clock_hw_cycles_per_sec()) /
+					   z_xtensa_lptim_hook_get_freq();
+
+		uint64_t missed_cycles = 0;
+
+		if (expected_cycles > ccount_diff) {
+			/* CCOUNT stalled during LPM. Fold the missed cycles into the
+			 * compensation so the cycle count picks up the real elapsed time,
+			 * and hand the span to the core directly: a sleep can outrun the
+			 * 32-bit CCOUNT, so the announce cannot come from the counter.
+			 * What CCOUNT did see stays there for the next announce.
+			 */
+			missed_cycles = expected_cycles - ccount_diff;
+			ccount_compensation += (uint32_t)missed_cycles;
+		}
+
+		timeout_idle = false;
+
+		if (missed_cycles > 0U) {
+			timer_core_announce_cycles64_from(key, missed_cycles);
+			return;
+		}
+
+		if (was_stopped) {
+			timer_core_announce_from(key);
+			return;
+		}
+
+		timer_core_announce_cycles64_from(key, 0);
+		return;
+	}
+#endif /* CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK */
+
+	if (was_stopped) {
+		timer_core_announce_from(key);
 		return;
 	}
 
-	k_spinlock_key_t key = sys_clock_lock();
-
-	uint64_t lptim_now = z_xtensa_lptim_hook_on_lpm_exit();
-	uint32_t ccount_diff = (uint32_t)ccount() - ccount_pre_idle;
-	uint64_t lptim_diff = lptim_now - lptim_pre_idle;
-	uint64_t expected_cycles =
-		(lptim_diff * sys_clock_hw_cycles_per_sec()) / z_xtensa_lptim_hook_get_freq();
-
-	uint64_t missed_cycles = 0;
-
-	if (expected_cycles > ccount_diff) {
-		/* CCOUNT stalled during LPM. Fold the missed cycles into the
-		 * compensation so the cycle count picks up the real elapsed time,
-		 * and hand the span to the core directly: a sleep can outrun the
-		 * 32-bit CCOUNT, so the announce cannot come from the counter.
-		 * What CCOUNT did see stays there for the next announce.
-		 */
-		missed_cycles = expected_cycles - ccount_diff;
-		ccount_compensation += (uint32_t)missed_cycles;
-	}
-
-	timeout_idle = false;
-
-	timer_core_announce_cycles64_from(key, missed_cycles);
+	sys_clock_unlock(key);
 }
-#endif /* CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK */
+#endif /* CONFIG_SYSTEM_CLOCK_SLOPPY_IDLE || CONFIG_XTENSA_TIMER_LPM_TIMER_HOOK */
 
 static int sys_clock_driver_init(void)
 {

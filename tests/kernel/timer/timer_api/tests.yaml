@@ -24,6 +24,7 @@ tests:
       - qemu_riscv32
       - qemu_x86
       - qemu_leon3
+      - qemu_xtensa/dc233c
     integration_platforms:
       - native_sim
     extra_configs:
