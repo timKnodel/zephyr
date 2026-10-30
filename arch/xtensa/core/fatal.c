@@ -5,7 +5,9 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/arch/cpu.h>
+#include <zephyr/sys/util.h>
 #include <inttypes.h>
+#include <xtensa/config/core-isa.h>
 #include <xtensa/config/specreg.h>
 #include <xtensa_backtrace.h>
 #include <zephyr/arch/xtensa/xtensa_ptr.h>
@@ -133,6 +135,17 @@ FUNC_NORETURN void arch_system_halt(unsigned int reason)
 {
 	xtensa_simulator_exit(255 - reason);
 	CODE_UNREACHABLE;
+}
+#else
+FUNC_NORETURN void arch_system_halt(unsigned int reason)
+{
+	ARG_UNUSED(reason);
+
+	(void)arch_irq_lock();
+	for (;;) {
+		/* Enter PWaitMode with all interrupts masked instead of busy-spinning */
+		__asm__ volatile("waiti " STRINGIFY(XCHAL_NUM_INTLEVELS));
+	}
 }
 #endif
 
