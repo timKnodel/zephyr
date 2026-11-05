@@ -29,6 +29,11 @@
 			};
 		};
 
+		/* a device that supports video_set_signal() */
+		test_video_sw_generator: video-sw-generator {
+			compatible = "zephyr,video-sw-generator";
+		};
+
 		test_video_emul_rx: video_emul_rx@10003000 {
 			compatible = "zephyr,video-emul-rx";
 			reg = <0x10003000 0x1000>;
