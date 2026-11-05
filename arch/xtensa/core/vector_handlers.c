@@ -15,6 +15,10 @@
 #include <zephyr/offsets.h>
 #include <zephyr/zsr.h>
 #include <zephyr/arch/common/exc_handle.h>
+#if defined(CONFIG_PM) && defined(CONFIG_SYS_CLOCK_EXISTS)
+#include <zephyr/drivers/timer/system_timer.h>
+#include <zephyr/pm/pm.h>
+#endif
 
 #include <xtensa_exc.h>
 #include <xtensa_internal.h>
@@ -530,6 +534,39 @@ __unused static void xtensa_handle_irq_lvl(int irq_lvl)
 	int irq;
 	uint32_t irq_mask;
 	uint32_t intenable;
+
+#if defined(CONFIG_PM) && defined(CONFIG_SYS_CLOCK_EXISTS)
+	/*
+	 * Mask non-ZLI interrupts (<= XCHAL_EXCM_LEVEL) while exiting kernel
+	 * idle so a higher-level maskable IRQ cannot preempt after clearing
+	 * _kernel.idle and run its ISR before sys_clock_idle_exit() finishes
+	 * compensating the system clock. Skip ZLI levels (> XCHAL_EXCM_LEVEL),
+	 * where arch_irq_lock() (rsil XCHAL_EXCM_LEVEL) would lower PS.INTLEVEL.
+	 *
+	 * Call sys_clock_idle_exit() directly rather than pm_system_resume():
+	 * Xtensa SoCs execute "rsil a2, 0" in pm_state_exit_post_ops(), which
+	 * would unmask PS.INTLEVEL=0 mid-ISR before the waking interrupt is
+	 * cleared, and pm_system_suspend() updates PM_STATS after pm_state_set()
+	 * returns. Device resume (PM_DEVICE_SYSTEM_MANAGED), pm_state_notify(),
+	 * and pm_state_exit_post_ops() remain deferred until waiti returns to
+	 * pm_system_suspend(), where the second sys_clock_idle_exit() call is a
+	 * no-op. Check pm_state_next_get() so k_cpu_idle() fallbacks and active
+	 * peer CPUs under CONFIG_SMP do not invoke sys_clock_idle_exit().
+	 */
+	if (irq_lvl <= XCHAL_EXCM_LEVEL) {
+		unsigned int key = arch_irq_lock();
+
+		if (_kernel.idle != 0) {
+			if (pm_state_next_get(arch_curr_cpu()->id)->state != PM_STATE_ACTIVE) {
+				_kernel.idle = 0;
+				sys_clock_idle_exit();
+			} else if (!IS_ENABLED(CONFIG_SMP)) {
+				_kernel.idle = 0;
+			}
+		}
+		arch_irq_unlock(key);
+	}
+#endif
 #if XCHAL_NUM_INTERRUPTS > 0
 	__asm__ volatile("rsr.interrupt %0" : "=r"(irq_mask));
 	__asm__ volatile("rsr.intenable %0" : "=r"(intenable));
