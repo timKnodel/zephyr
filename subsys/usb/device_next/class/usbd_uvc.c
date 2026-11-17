@@ -535,29 +535,52 @@ static int uvc_get_vs_probe(const struct device *dev, struct net_buf *const buf,
 
 static int uvc_set_vs_probe(const struct device *dev, const struct net_buf *const buf)
 {
+	const struct uvc_config *cfg = dev->config;
 	struct uvc_data *data = dev->data;
 	const size_t size = MIN(sizeof(struct uvc_probe), buf->len);
+	struct uvc_format_common_descriptor *format_desc;
+	struct uvc_frame_common_descriptor *frame_desc;
 	struct uvc_probe probe = {0};
-	struct uvc_probe max = {0};
-	int ret;
+	uint8_t next_format_id;
+	uint8_t next_frame_id;
+	uint8_t max_formats;
 
 	memcpy(&probe, buf->data, size);
 
-	ret = uvc_get_vs_probe_struct(dev, &max, UVC_GET_MAX);
-	if (ret != 0) {
-		return ret;
-	}
-
-	if (probe.bFrameIndex > max.bFrameIndex) {
-		LOG_WRN("The bFrameIndex %u requested is beyond the max %u",
-			probe.bFrameIndex, max.bFrameIndex);
-		return -ERANGE;
-	}
-
-	if (probe.bFormatIndex > max.bFormatIndex) {
+	max_formats = cfg->desc->if1_hdr.bNumFormats;
+	if (probe.bFormatIndex > max_formats) {
 		LOG_WRN("The bFormatIndex %u requested is beyond the max %u",
-			probe.bFormatIndex, max.bFormatIndex);
+			probe.bFormatIndex, max_formats);
 		return -ERANGE;
+	}
+
+	next_format_id = (probe.bFormatIndex != 0) ? probe.bFormatIndex : data->format_id;
+
+	/*
+	 * If bFrameIndex is 0, keep the current frame_id when the format is
+	 * unchanged, or reset to the default frame index (1) when it changed.
+	 */
+	if (probe.bFrameIndex != 0) {
+		next_frame_id = probe.bFrameIndex;
+	} else if (next_format_id != data->format_id) {
+		next_frame_id = 1;
+	} else {
+		next_frame_id = data->frame_id;
+	}
+
+	uvc_get_vs_fmtfrm_desc(dev, next_format_id, next_frame_id, &format_desc, &frame_desc);
+	if (format_desc == NULL) {
+		return -EINVAL;
+	}
+
+	if (probe.bFrameIndex > format_desc->bNumFrameDescriptors) {
+		LOG_WRN("The bFrameIndex %u requested is beyond the max %u",
+			probe.bFrameIndex, format_desc->bNumFrameDescriptors);
+		return -ERANGE;
+	}
+
+	if (frame_desc == NULL) {
+		return -EINVAL;
 	}
 
 	if (probe.dwFrameInterval != 0) {
@@ -565,13 +588,8 @@ static int uvc_set_vs_probe(const struct device *dev, const struct net_buf *cons
 		data->video_frmival.denominator = NSEC_PER_SEC / 100;
 	}
 
-	if (probe.bFrameIndex != 0) {
-		data->frame_id = probe.bFrameIndex;
-	}
-
-	if (probe.bFormatIndex != 0) {
-		data->format_id = probe.bFormatIndex;
-	}
+	data->format_id = next_format_id;
+	data->frame_id = next_frame_id;
 
 	return 0;
 }
@@ -597,6 +615,11 @@ static int uvc_set_vs_commit(const struct device *dev, const struct net_buf *con
 	__ASSERT_NO_MSG(data->video_dev != NULL);
 
 	ret = uvc_set_vs_probe(dev, buf);
+	if (ret != 0) {
+		return ret;
+	}
+
+	ret = uvc_get_vs_format_from_desc(dev, fmt);
 	if (ret != 0) {
 		return ret;
 	}
