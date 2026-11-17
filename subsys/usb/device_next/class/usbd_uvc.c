@@ -163,17 +163,24 @@ static void uvc_flush_queue(const struct device *dev);
 
 /* UVC helper functions */
 
-/* Get the format and frame descriptors selected for the given VideoStreaming interface. */
-static void uvc_get_vs_fmtfrm_desc(const struct device *dev,
+/*
+ * Get the format and frame descriptors for the given format and frame IDs.
+ *
+ * frame_desc may be NULL to look up only the format descriptor.
+ */
+static void uvc_get_vs_fmtfrm_desc(const struct device *dev, const uint8_t format_id,
+				   const uint8_t frame_id,
 				   struct uvc_format_common_descriptor **const format_desc,
 				   struct uvc_frame_common_descriptor **const frame_desc)
 {
 	const struct uvc_config *cfg = dev->config;
-	struct uvc_data *data = dev->data;
-	int i;
+	const struct uvc_data *data = dev->data;
+	unsigned int i;
+
+	__ASSERT_NO_MSG(format_desc != NULL);
 
 	*format_desc = NULL;
-	for (i = 0; i < ARRAY_SIZE(cfg->desc->if1_fmts); i++) {
+	for (i = 0; i < data->fmt_desc_idx; i++) {
 		struct uvc_format_common_descriptor *desc = &cfg->desc->if1_fmts[i].fmt;
 
 		LOG_DBG("Walking through format %u, subtype %u, index %u, ptr %p",
@@ -182,14 +189,23 @@ static void uvc_get_vs_fmtfrm_desc(const struct device *dev,
 		if ((desc->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED ||
 		     desc->bDescriptorSubtype == UVC_VS_FORMAT_MJPEG ||
 		     desc->bDescriptorSubtype == UVC_VS_FORMAT_FRAME_BASED) &&
-		     desc->bFormatIndex == data->format_id) {
+		    desc->bFormatIndex == format_id) {
 			*format_desc = desc;
 			break;
 		}
 	}
 
+	if (frame_desc == NULL) {
+		return;
+	}
+
 	*frame_desc = NULL;
-	for (i++; i < ARRAY_SIZE(cfg->desc->if1_fmts); i++) {
+
+	if (*format_desc == NULL) {
+		return;
+	}
+
+	for (i++; i < data->fmt_desc_idx; i++) {
 		struct uvc_frame_common_descriptor *desc = &cfg->desc->if1_fmts[i].frm;
 
 		LOG_DBG("Walking through frame %u, subtype %u, index %u, ptr %p",
@@ -201,7 +217,7 @@ static void uvc_get_vs_fmtfrm_desc(const struct device *dev,
 			break;
 		}
 
-		if (desc->bFrameIndex == data->frame_id) {
+		if (desc->bFrameIndex == frame_id) {
 			*frame_desc = desc;
 			break;
 		}
@@ -239,15 +255,6 @@ static int uvc_get_vs_probe_format_index(const struct device *dev, struct uvc_pr
 {
 	const struct uvc_config *cfg = dev->config;
 	struct uvc_data *data = dev->data;
-	uint8_t max = 0;
-
-	for (int i = 0; i < ARRAY_SIZE(cfg->desc->if1_fmts); i++) {
-		struct uvc_format_common_descriptor *desc = &cfg->desc->if1_fmts[i].fmt;
-
-		max += desc->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED ||
-		       desc->bDescriptorSubtype == UVC_VS_FORMAT_MJPEG ||
-		       desc->bDescriptorSubtype == UVC_VS_FORMAT_FRAME_BASED;
-	}
 
 	switch (request) {
 	case UVC_GET_RES:
@@ -256,7 +263,7 @@ static int uvc_get_vs_probe_format_index(const struct device *dev, struct uvc_pr
 		probe->bFormatIndex = 1;
 		break;
 	case UVC_GET_MAX:
-		probe->bFormatIndex = max;
+		probe->bFormatIndex = cfg->desc->if1_hdr.bNumFormats;
 		break;
 	case UVC_GET_CUR:
 		probe->bFormatIndex = data->format_id;
@@ -271,34 +278,8 @@ static int uvc_get_vs_probe_format_index(const struct device *dev, struct uvc_pr
 static int uvc_get_vs_probe_frame_index(const struct device *dev, struct uvc_probe *const probe,
 					const uint8_t request)
 {
-	const struct uvc_config *cfg = dev->config;
 	struct uvc_data *data = dev->data;
-	uint8_t max = 0;
-	int i;
-
-	/* Search the current format */
-	for (i = 0; i < ARRAY_SIZE(cfg->desc->if1_fmts); i++) {
-		struct uvc_format_common_descriptor *desc = &cfg->desc->if1_fmts[i].fmt;
-
-		if ((desc->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED ||
-		     desc->bDescriptorSubtype == UVC_VS_FORMAT_MJPEG ||
-		     desc->bDescriptorSubtype == UVC_VS_FORMAT_FRAME_BASED) &&
-		     desc->bFormatIndex == data->format_id) {
-			break;
-		}
-	}
-
-	/* Seek until the next format */
-	for (i++; i < ARRAY_SIZE(cfg->desc->if1_fmts); i++) {
-		struct uvc_frame_common_descriptor *desc = &cfg->desc->if1_fmts[i].frm;
-
-		if (desc->bDescriptorSubtype != UVC_VS_FRAME_UNCOMPRESSED &&
-		    desc->bDescriptorSubtype != UVC_VS_FRAME_MJPEG &&
-		    desc->bDescriptorSubtype != UVC_VS_FRAME_FRAME_BASED) {
-			break;
-		}
-		max++;
-	}
+	struct uvc_format_common_descriptor *format_desc;
 
 	switch (request) {
 	case UVC_GET_RES:
@@ -307,7 +288,11 @@ static int uvc_get_vs_probe_frame_index(const struct device *dev, struct uvc_pro
 		probe->bFrameIndex = 1;
 		break;
 	case UVC_GET_MAX:
-		probe->bFrameIndex = max;
+		uvc_get_vs_fmtfrm_desc(dev, data->format_id, 0, &format_desc, NULL);
+		if (format_desc == NULL) {
+			return -EINVAL;
+		}
+		probe->bFrameIndex = format_desc->bNumFrameDescriptors;
 		break;
 	case UVC_GET_CUR:
 		probe->bFrameIndex = data->frame_id;
@@ -327,7 +312,7 @@ static int uvc_get_vs_probe_frame_interval(const struct device *dev, struct uvc_
 	struct uvc_frame_common_descriptor *frame_desc;
 	int min, max, max_id;
 
-	uvc_get_vs_fmtfrm_desc(dev, &format_desc, &frame_desc);
+	uvc_get_vs_fmtfrm_desc(dev, data->format_id, data->frame_id, &format_desc, &frame_desc);
 	if (format_desc == NULL || frame_desc == NULL) {
 		LOG_DBG("Selected format ID or frame ID not found");
 		return -EINVAL;
@@ -411,7 +396,7 @@ static int uvc_get_vs_format_from_desc(const struct device *dev, struct video_fo
 	struct uvc_frame_common_descriptor *frame_desc;
 
 	/* Update the format based on the probe message from the host */
-	uvc_get_vs_fmtfrm_desc(dev, &format_desc, &frame_desc);
+	uvc_get_vs_fmtfrm_desc(dev, data->format_id, data->frame_id, &format_desc, &frame_desc);
 	if (format_desc == NULL || frame_desc == NULL) {
 		LOG_ERR("Invalid format ID (%u) and/or frame ID (%u)",
 			data->format_id, data->frame_id);
