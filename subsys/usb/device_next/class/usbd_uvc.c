@@ -95,6 +95,12 @@ struct uvc_desc {
 	struct usb_ep_descriptor if1_ep_hs;
 };
 
+struct uvc_stream_param {
+	struct video_frmival frmival;
+	uint8_t format_id;
+	uint8_t frame_id;
+};
+
 struct uvc_data {
 	/* Input buffers to which enqueued video buffers land */
 	struct k_fifo fifo_in;
@@ -106,17 +112,19 @@ struct uvc_data {
 	struct uvc_payload_header payload_header;
 	/* Video device that is connected to this UVC stream */
 	const struct device *video_dev;
-	/* Video format cached locally for efficiency */
+	/* Committed video format cached locally for efficiency */
 	struct video_format video_fmt;
-	/* Current frame interval selected by the host */
-	struct video_frmival video_frmival;
+	/* Negotiated parameters for VideoStreaming PROBE control */
+	struct uvc_stream_param probe;
+	/* Active parameters set by VideoStreaming COMMIT control */
+	struct uvc_stream_param commit;
 	/* Signal to alert video devices of buffer-related evenets */
 	struct k_poll_signal *video_sig;
 	/* Last pixel format that was added by uvc_add_format() */
 	uint32_t last_pix_fmt;
 	/* Last format descriptor that was added by uvc_add_format() */
 	struct uvc_format_common_descriptor *last_format_desc;
-	/* Makes sure flushing the stream only happens in one context at a time */
+	/* Serializes stream FIFO flushing and committed format updates */
 	struct k_mutex mutex;
 	/* Zero Length packet used to reset a stream when restarted */
 	struct net_buf zlp;
@@ -130,10 +138,6 @@ struct uvc_data {
 	unsigned int fmt_desc_idx;
 	/* UVC error from latest request */
 	uint8_t err;
-	/* Format currently selected by the host */
-	uint8_t format_id;
-	/* Frame currently selected by the host */
-	uint8_t frame_id;
 };
 
 struct uvc_config {
@@ -250,11 +254,11 @@ static size_t uvc_get_bulk_mps(struct usbd_class_data *const c_data)
 	return 64U;
 }
 
-static int uvc_get_vs_probe_format_index(const struct device *dev, struct uvc_probe *const probe,
-					 const uint8_t request)
+static int uvc_get_vs_probe_format_index(const struct device *dev,
+					 const struct uvc_stream_param *const param,
+					 struct uvc_probe *const probe, const uint8_t request)
 {
 	const struct uvc_config *cfg = dev->config;
-	struct uvc_data *data = dev->data;
 
 	switch (request) {
 	case UVC_GET_RES:
@@ -266,7 +270,7 @@ static int uvc_get_vs_probe_format_index(const struct device *dev, struct uvc_pr
 		probe->bFormatIndex = cfg->desc->if1_hdr.bNumFormats;
 		break;
 	case UVC_GET_CUR:
-		probe->bFormatIndex = data->format_id;
+		probe->bFormatIndex = param->format_id;
 		break;
 	default:
 		return -EINVAL;
@@ -275,10 +279,10 @@ static int uvc_get_vs_probe_format_index(const struct device *dev, struct uvc_pr
 	return 0;
 }
 
-static int uvc_get_vs_probe_frame_index(const struct device *dev, struct uvc_probe *const probe,
-					const uint8_t request)
+static int uvc_get_vs_probe_frame_index(const struct device *dev,
+					const struct uvc_stream_param *const param,
+					struct uvc_probe *const probe, const uint8_t request)
 {
-	struct uvc_data *data = dev->data;
 	struct uvc_format_common_descriptor *format_desc;
 
 	switch (request) {
@@ -288,14 +292,14 @@ static int uvc_get_vs_probe_frame_index(const struct device *dev, struct uvc_pro
 		probe->bFrameIndex = 1;
 		break;
 	case UVC_GET_MAX:
-		uvc_get_vs_fmtfrm_desc(dev, data->format_id, 0, &format_desc, NULL);
+		uvc_get_vs_fmtfrm_desc(dev, param->format_id, 0, &format_desc, NULL);
 		if (format_desc == NULL) {
 			return -EINVAL;
 		}
 		probe->bFrameIndex = format_desc->bNumFrameDescriptors;
 		break;
 	case UVC_GET_CUR:
-		probe->bFrameIndex = data->frame_id;
+		probe->bFrameIndex = param->frame_id;
 		break;
 	default:
 		return -EINVAL;
@@ -304,15 +308,15 @@ static int uvc_get_vs_probe_frame_index(const struct device *dev, struct uvc_pro
 	return 0;
 }
 
-static int uvc_get_vs_probe_frame_interval(const struct device *dev, struct uvc_probe *const probe,
-					   const uint8_t request)
+static int uvc_get_vs_probe_frame_interval(const struct device *dev,
+					   const struct uvc_stream_param *const param,
+					   struct uvc_probe *const probe, const uint8_t request)
 {
-	struct uvc_data *data = dev->data;
 	struct uvc_format_common_descriptor *format_desc;
 	struct uvc_frame_common_descriptor *frame_desc;
 	int min, max, max_id;
 
-	uvc_get_vs_fmtfrm_desc(dev, data->format_id, data->frame_id, &format_desc, &frame_desc);
+	uvc_get_vs_fmtfrm_desc(dev, param->format_id, param->frame_id, &format_desc, &frame_desc);
 	if (format_desc == NULL || frame_desc == NULL) {
 		LOG_DBG("Selected format ID or frame ID not found");
 		return -EINVAL;
@@ -352,7 +356,7 @@ static int uvc_get_vs_probe_frame_interval(const struct device *dev, struct uvc_
 		probe->dwFrameInterval = sys_cpu_to_le32(1);
 		break;
 	case UVC_GET_CUR:
-		probe->dwFrameInterval = sys_cpu_to_le32(data->video_frmival.numerator);
+		probe->dwFrameInterval = sys_cpu_to_le32(param->frmival.numerator);
 		break;
 	default:
 		return -EINVAL;
@@ -361,12 +365,9 @@ static int uvc_get_vs_probe_frame_interval(const struct device *dev, struct uvc_
 	return 0;
 }
 
-static int uvc_get_vs_probe_max_size(const struct device *dev, struct uvc_probe *const probe,
-				     const uint8_t request)
+static int uvc_get_vs_probe_max_size(struct uvc_probe *const probe, const uint8_t request,
+				     const uint32_t max_frame_size)
 {
-	struct uvc_data *data = dev->data;
-	struct video_format *fmt = &data->video_fmt;
-	uint32_t max_frame_size = fmt->size;
 	uint32_t max_payload_size = max_frame_size + UVC_MAX_HEADER_LENGTH;
 
 	switch (request) {
@@ -389,17 +390,16 @@ static int uvc_get_vs_probe_max_size(const struct device *dev, struct uvc_probe 
 	return 0;
 }
 
-static int uvc_get_vs_format_from_desc(const struct device *dev, struct video_format *const fmt)
+static int uvc_get_vs_format_from_desc(const struct device *dev, const uint8_t format_id,
+				       const uint8_t frame_id, struct video_format *const fmt)
 {
-	struct uvc_data *data = dev->data;
 	struct uvc_format_common_descriptor *format_desc = NULL;
 	struct uvc_frame_common_descriptor *frame_desc;
 
-	/* Update the format based on the probe message from the host */
-	uvc_get_vs_fmtfrm_desc(dev, data->format_id, data->frame_id, &format_desc, &frame_desc);
+	/* Update the format based on the selected descriptors */
+	uvc_get_vs_fmtfrm_desc(dev, format_id, frame_id, &format_desc, &frame_desc);
 	if (format_desc == NULL || frame_desc == NULL) {
-		LOG_ERR("Invalid format ID (%u) and/or frame ID (%u)",
-			data->format_id, data->frame_id);
+		LOG_ERR("Invalid format ID (%u) and/or frame ID (%u)", format_id, frame_id);
 		return -EINVAL;
 	}
 
@@ -434,34 +434,34 @@ static int uvc_get_vs_format_from_desc(const struct device *dev, struct video_fo
 	return video_estimate_fmt_size(fmt);
 }
 
-static int uvc_get_vs_probe_struct(const struct device *dev, struct uvc_probe *const probe,
-				   const uint8_t request)
+static int uvc_get_vs_probe_struct(const struct device *dev,
+				   const struct uvc_stream_param *const param,
+				   struct uvc_probe *const probe, const uint8_t request)
 {
-	struct uvc_data *data = dev->data;
-	struct video_format *fmt = &data->video_fmt;
+	struct video_format fmt = {0};
 	int ret;
 
-	ret = uvc_get_vs_probe_format_index(dev, probe, request);
+	ret = uvc_get_vs_probe_format_index(dev, param, probe, request);
 	if (ret != 0) {
 		return ret;
 	}
 
-	ret = uvc_get_vs_probe_frame_index(dev, probe, request);
+	ret = uvc_get_vs_probe_frame_index(dev, param, probe, request);
 	if (ret != 0) {
 		return ret;
 	}
 
-	ret = uvc_get_vs_format_from_desc(dev, fmt);
+	ret = uvc_get_vs_format_from_desc(dev, param->format_id, param->frame_id, &fmt);
 	if (ret != 0) {
 		return ret;
 	}
 
-	ret = uvc_get_vs_probe_frame_interval(dev, probe, request);
+	ret = uvc_get_vs_probe_frame_interval(dev, param, probe, request);
 	if (ret != 0) {
 		return ret;
 	}
 
-	ret = uvc_get_vs_probe_max_size(dev, probe, request);
+	ret = uvc_get_vs_probe_max_size(probe, request, fmt.size);
 	if (ret != 0) {
 		return ret;
 	}
@@ -486,10 +486,10 @@ static int uvc_get_vs_probe_struct(const struct device *dev, struct uvc_probe *c
 	return 0;
 }
 
-static int uvc_get_vs_probe(const struct device *dev, struct net_buf *const buf,
-			    const struct usb_setup_packet *const setup)
+static int uvc_get_vs_param(const struct device *dev, const struct uvc_stream_param *const param,
+			    struct net_buf *const buf, const struct usb_setup_packet *const setup)
 {
-	struct uvc_data *data = dev->data;
+	const struct uvc_data *data = dev->data;
 	const size_t size = MIN(net_buf_tailroom(buf),
 				MIN(sizeof(struct uvc_probe), setup->wLength));
 	struct uvc_probe probe = {0};
@@ -501,7 +501,7 @@ static int uvc_get_vs_probe(const struct device *dev, struct net_buf *const buf,
 			return -ENOTSUP;
 		}
 
-		net_buf_add_u8(buf, UVC_INFO_SUPPORTS_GET);
+		net_buf_add_u8(buf, UVC_INFO_SUPPORTS_GET | UVC_INFO_SUPPORTS_SET);
 		return 0;
 	case UVC_GET_LEN:
 		if (size < 2) {
@@ -520,7 +520,7 @@ static int uvc_get_vs_probe(const struct device *dev, struct net_buf *const buf,
 	case UVC_GET_MAX:
 		__fallthrough;
 	case UVC_GET_CUR:
-		ret = uvc_get_vs_probe_struct(dev, &probe, setup->bRequest);
+		ret = uvc_get_vs_probe_struct(dev, param, &probe, setup->bRequest);
 		if (ret != 0) {
 			return ret;
 		}
@@ -532,39 +532,39 @@ static int uvc_get_vs_probe(const struct device *dev, struct net_buf *const buf,
 	}
 }
 
-static int uvc_set_vs_probe(const struct device *dev, const struct net_buf *const buf)
+static int uvc_set_vs_param(const struct device *dev, struct uvc_stream_param *const param,
+			    const struct net_buf *const buf)
 {
 	const struct uvc_config *cfg = dev->config;
-	struct uvc_data *data = dev->data;
 	const size_t size = MIN(sizeof(struct uvc_probe), buf->len);
 	struct uvc_format_common_descriptor *format_desc;
 	struct uvc_frame_common_descriptor *frame_desc;
-	struct uvc_probe probe = {0};
+	struct uvc_probe req = {0};
 	uint8_t next_format_id;
 	uint8_t next_frame_id;
 	uint8_t max_formats;
 
-	memcpy(&probe, buf->data, size);
+	memcpy(&req, buf->data, size);
 
 	max_formats = cfg->desc->if1_hdr.bNumFormats;
-	if (probe.bFormatIndex > max_formats) {
-		LOG_WRN("The bFormatIndex %u requested is beyond the max %u", probe.bFormatIndex,
+	if (req.bFormatIndex > max_formats) {
+		LOG_WRN("The bFormatIndex %u requested is beyond the max %u", req.bFormatIndex,
 			max_formats);
 		return -ERANGE;
 	}
 
-	next_format_id = (probe.bFormatIndex != 0) ? probe.bFormatIndex : data->format_id;
+	next_format_id = (req.bFormatIndex != 0) ? req.bFormatIndex : param->format_id;
 
 	/*
 	 * If bFrameIndex is 0, keep the current frame_id when the format is
 	 * unchanged, or reset to the default frame index (1) when it changed.
 	 */
-	if (probe.bFrameIndex != 0) {
-		next_frame_id = probe.bFrameIndex;
-	} else if (next_format_id != data->format_id) {
+	if (req.bFrameIndex != 0) {
+		next_frame_id = req.bFrameIndex;
+	} else if (next_format_id != param->format_id) {
 		next_frame_id = 1;
 	} else {
-		next_frame_id = data->frame_id;
+		next_frame_id = param->frame_id;
 	}
 
 	uvc_get_vs_fmtfrm_desc(dev, next_format_id, next_frame_id, &format_desc, &frame_desc);
@@ -572,8 +572,8 @@ static int uvc_set_vs_probe(const struct device *dev, const struct net_buf *cons
 		return -EINVAL;
 	}
 
-	if (probe.bFrameIndex > format_desc->bNumFrameDescriptors) {
-		LOG_WRN("The bFrameIndex %u requested is beyond the max %u", probe.bFrameIndex,
+	if (req.bFrameIndex > format_desc->bNumFrameDescriptors) {
+		LOG_WRN("The bFrameIndex %u requested is beyond the max %u", req.bFrameIndex,
 			format_desc->bNumFrameDescriptors);
 		return -ERANGE;
 	}
@@ -582,56 +582,86 @@ static int uvc_set_vs_probe(const struct device *dev, const struct net_buf *cons
 		return -EINVAL;
 	}
 
-	if (probe.dwFrameInterval != 0) {
-		data->video_frmival.numerator = sys_le32_to_cpu(probe.dwFrameInterval);
-		data->video_frmival.denominator = NSEC_PER_SEC / 100;
+	if (req.dwFrameInterval != 0) {
+		param->frmival.numerator = sys_le32_to_cpu(req.dwFrameInterval);
+		param->frmival.denominator = NSEC_PER_SEC / 100;
 	}
 
-	data->format_id = next_format_id;
-	data->frame_id = next_frame_id;
+	param->format_id = next_format_id;
+	param->frame_id = next_frame_id;
 
 	return 0;
+}
+
+static int uvc_get_vs_probe(const struct device *dev, struct net_buf *const buf,
+			    const struct usb_setup_packet *const setup)
+{
+	const struct uvc_data *data = dev->data;
+
+	return uvc_get_vs_param(dev, &data->probe, buf, setup);
+}
+
+static int uvc_set_vs_probe(const struct device *dev, const struct net_buf *const buf)
+{
+	struct uvc_data *data = dev->data;
+
+	return uvc_set_vs_param(dev, &data->probe, buf);
 }
 
 static int uvc_get_vs_commit(const struct device *dev, struct net_buf *const buf,
 			     const struct usb_setup_packet *const setup)
 {
-	if (setup->bRequest != UVC_GET_CUR) {
+	const struct uvc_data *data = dev->data;
+
+	if (setup->bRequest != UVC_GET_CUR && setup->bRequest != UVC_GET_LEN &&
+	    setup->bRequest != UVC_GET_INFO) {
 		LOG_WRN("Invalid commit bRequest %u", setup->bRequest);
 		return -EINVAL;
 	}
 
-	return uvc_get_vs_probe(dev, buf, setup);
+	return uvc_get_vs_param(dev, &data->commit, buf, setup);
 }
 
 static int uvc_set_vs_commit(const struct device *dev, const struct net_buf *const buf)
 {
 	struct uvc_data *data = dev->data;
-	struct video_format *fmt = &data->video_fmt;
-	struct video_frmival *frmival = &data->video_frmival;
+	/* Default next driver state to what was negotiated (probe). */
+	struct uvc_stream_param next = data->probe;
+	struct video_format new_fmt = {0};
 	int ret;
 
 	__ASSERT_NO_MSG(data->video_dev != NULL);
 
-	ret = uvc_set_vs_probe(dev, buf);
+	ret = uvc_set_vs_param(dev, &next, buf);
 	if (ret != 0) {
 		return ret;
 	}
 
-	ret = uvc_get_vs_format_from_desc(dev, fmt);
+	ret = uvc_get_vs_format_from_desc(dev, next.format_id, next.frame_id, &new_fmt);
 	if (ret != 0) {
 		return ret;
 	}
 
 	LOG_INF("Host selected format '%s' %ux%u, frame interval %u/%u",
-		VIDEO_FOURCC_TO_STR(fmt->pixelformat), fmt->width, fmt->height,
-		frmival->numerator, frmival->denominator);
+		VIDEO_FOURCC_TO_STR(new_fmt.pixelformat), new_fmt.width, new_fmt.height,
+		next.frmival.numerator, next.frmival.denominator);
+
+	LOG_DBG("Locking the UVC stream");
+	k_mutex_lock(&data->mutex, K_FOREVER);
+
+	data->commit = next;
+	data->probe = next;
+	data->video_fmt = new_fmt;
 
 	if (atomic_test_bit(&data->state, UVC_STATE_STREAM_READY)) {
 		atomic_set_bit(&data->state, UVC_STATE_STREAM_RESTART);
 	}
 
 	atomic_set_bit(&data->state, UVC_STATE_STREAM_READY);
+
+	LOG_DBG("Unlocking the UVC stream");
+	k_mutex_unlock(&data->mutex);
+
 	uvc_flush_queue(dev);
 
 	return 0;
@@ -1563,7 +1593,7 @@ int uvc_device_enable(const struct device *const dev)
 	cfg->desc->if1_hdr.wTotalLength = sys_cpu_to_le16(cfg->desc->if1_hdr.wTotalLength);
 
 	/* Generating the default probe message now that descriptors are complete */
-	ret = uvc_get_vs_probe_struct(dev, &data->default_probe, UVC_GET_CUR);
+	ret = uvc_get_vs_probe_struct(dev, &data->probe, &data->default_probe, UVC_GET_CUR);
 	if (ret != 0) {
 		LOG_ERR("init: failed to query the default probe");
 		return ret;
@@ -2043,7 +2073,9 @@ static int uvc_get_format(const struct device *dev, struct video_format *const f
 		return -EAGAIN;
 	}
 
+	k_mutex_lock(&data->mutex, K_FOREVER);
 	*fmt = data->video_fmt;
+	k_mutex_unlock(&data->mutex);
 
 	return 0;
 }
@@ -2057,7 +2089,9 @@ static int uvc_get_frmival(const struct device *dev, struct video_frmival *const
 		return -EAGAIN;
 	}
 
-	*frmival = data->video_frmival;
+	k_mutex_lock(&data->mutex, K_FOREVER);
+	*frmival = data->commit.frmival;
+	k_mutex_unlock(&data->mutex);
 
 	return 0;
 }
@@ -2106,8 +2140,10 @@ static int uvc_preinit(const struct device *dev)
 	__ASSERT_NO_MSG(dev->config != NULL);
 
 	data->payload_header.bHeaderLength = 2;
-	data->format_id = 1;
-	data->frame_id = 1;
+	data->probe.format_id = 1;
+	data->probe.frame_id = 1;
+	data->commit.format_id = 1;
+	data->commit.frame_id = 1;
 
 	k_fifo_init(&data->fifo_in);
 	k_fifo_init(&data->fifo_out);
