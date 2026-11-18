@@ -19,8 +19,47 @@ properties:
     type: int
     default: 1000000
     description: |
-      Baud rate for overdrive speed data communication. The default value of
-      1000000 provides timing of t_low1=1.0us, t_low0=9.0us, t_slot=10.0us.
+      Default baud rate for overdrive speed data communication. The default
+      value of 1000000 provides timing of t_low1=1.0us, t_low0=9.0us,
+      t_slot=10.0us. Individual overdrive slot operations may override this
+      rate via overdrive-read-baud, overdrive-write0-baud, and
+      overdrive-write1-baud. Configuring different per-slot baud rates calls
+      uart_configure() whenever the baud rate changes between bit slots (which
+      may add overhead or reset FIFOs/re-apply pinctrl on some UART drivers).
+      When all bit slots use the same baud rate, no UART reconfiguration
+      occurs between data bits.
+
+  overdrive-read-baud:
+    type: int
+    description: |
+      Optional baud rate for overdrive speed read bit slots. If omitted,
+      defaults to overdrive-data-baud.
+
+  overdrive-write0-baud:
+    type: int
+    description: |
+      Optional baud rate for overdrive speed write-0 bit slots. If omitted,
+      defaults to overdrive-data-baud. Useful when overdrive-data-baud is set
+      above 1.5 MBd to shorten read and write-1 low pulses while keeping the
+      write-0 low duration (9 bit periods of 0x00) above the peripheral's
+      minimum t_W0L.
+
+  overdrive-write1-baud:
+    type: int
+    description: |
+      Optional baud rate for overdrive speed write-1 bit slots. If omitted,
+      defaults to overdrive-data-baud.
+
+  overdrive-read-sample-bit-start:
+    type: int
+    default: 0
+    enum: [0, 1, 2, 3, 4, 5, 6, 7]
+    description: |
+      First UART RX data bit index checked during a 1-Wire read slot in
+      overdrive mode; bits D0..(N-1) are ignored and D(N)..D7 must all
+      read high for a '1' bit. The default of 0 checks all bits D0..D7
+      (equivalent to rx == 0xFF). Setting a higher index ignores earlier bits
+      on buses with slower pull-up RC rise times.
 
   overdrive-reset-baud:
     type: int

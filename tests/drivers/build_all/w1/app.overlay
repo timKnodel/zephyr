@@ -79,6 +79,12 @@
 
 			test_uart_w1_serial_od: w1-serial-od {
 				compatible = "zephyr,w1-serial";
+				overdrive-data-baud = <1000000>;
+				overdrive-read-baud = <2000000>;
+				overdrive-write0-baud = <1000000>;
+				overdrive-write1-baud = <2000000>;
+				overdrive-read-sample-bit-start = <3>;
+				overdrive-reset-baud = <115200>;
 				overdrive-reset-byte = <0xc0>;
 				pre-reset-recovery-us = <100>;
 				slot-recovery-us = <5>;

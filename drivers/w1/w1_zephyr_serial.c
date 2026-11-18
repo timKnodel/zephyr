@@ -24,6 +24,7 @@
 #include <zephyr/drivers/w1.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/__assert.h>
+#include <zephyr/sys/util.h>
 
 LOG_MODULE_REGISTER(w1_serial, CONFIG_W1_LOG_LEVEL);
 
@@ -44,12 +45,18 @@ struct w1_serial_config {
 	struct w1_controller_config controller_config;
 	/** UART device used for 1-Wire communication */
 	const struct device *uart_dev;
-	/** Baud rate for overdrive speed data communication */
-	uint32_t od_data_baud;
+	/** Baud rate for overdrive speed read bit slots */
+	uint32_t od_read_baud;
+	/** Baud rate for overdrive speed write-0 bit slots */
+	uint32_t od_write0_baud;
+	/** Baud rate for overdrive speed write-1 bit slots */
+	uint32_t od_write1_baud;
 	/** Baud rate for overdrive speed reset/presence detection */
 	uint32_t od_reset_baud;
 	/** UART byte transmitted for an overdrive speed reset pulse */
 	uint8_t od_reset_byte;
+	/** First UART RX data bit index (0..7) checked during overdrive read slots */
+	uint8_t od_read_sample_bit_start;
 	/** Recovery delay (us) before transmitting reset pulse */
 	uint32_t pre_reset_recovery_us;
 	/** Recovery delay (us) after each 1-Wire slot (reset or bit) byte is received */
@@ -63,73 +70,74 @@ struct w1_serial_data {
 	bool overdrive_active;
 };
 
+static int w1_serial_set_baud(const struct device *dev, uint32_t baud, bool force)
+{
+	const struct w1_serial_config *cfg = dev->config;
+	struct w1_serial_data *data = dev->data;
+	const uint32_t prev_baud = data->uart_cfg.baudrate;
+	struct uart_config uart_cfg;
+
+	if (!force && prev_baud == baud) {
+		return 0;
+	}
+
+	if (prev_baud > 0U) {
+		/*
+		 * Wait one bit period at the previous baud rate before
+		 * reconfiguring the UART, as uart_poll_in() returns mid-stop-bit
+		 * (~9.5T) while the transmitter is still shifting out the second
+		 * half of the stop bit.
+		 */
+		k_busy_wait(DIV_ROUND_UP(USEC_PER_SEC, prev_baud));
+	}
+
+	uart_cfg = data->uart_cfg;
+	uart_cfg.baudrate = baud;
+	if (uart_configure(cfg->uart_dev, &uart_cfg) != 0) {
+		LOG_ERR("Failed to set baud rate %u", baud);
+		data->uart_cfg.baudrate = 0U;
+		return -EIO;
+	}
+
+	data->uart_cfg.baudrate = baud;
+	return 0;
+}
+
 /*
  * Concurrently transmits and receives one 1-Wire bit
  * by sending and receiving one uart byte
  */
-static int serial_tx_rx(const struct device *dev, const uint8_t *tx_data, uint8_t *rx_data,
-			size_t len, uint32_t timeout)
+static int serial_tx_rx(const struct device *dev, uint8_t tx_byte, uint8_t *rx_byte,
+			uint32_t timeout, uint32_t baud)
 {
 	const struct w1_serial_config *cfg = dev->config;
 	k_timepoint_t end;
 	uint8_t dummy;
-	int ret = 0;
+	int ret;
 
-	__ASSERT_NO_MSG(tx_data != NULL);
-	__ASSERT_NO_MSG(rx_data != NULL);
-
-	for (int i = 0; i < len; ++i) {
-		while (uart_poll_in(cfg->uart_dev, &dummy) == 0) {
-			/* poll in any buffered data */
-		}
-
-		uart_poll_out(cfg->uart_dev, tx_data[i]);
-		end = sys_timepoint_calc(K_USEC(timeout));
-
-		do {
-			ret = uart_poll_in(cfg->uart_dev, &rx_data[i]);
-		} while (ret != 0 && !sys_timepoint_expired(end));
-
-		if (ret != 0) {
-			return ret;
-		}
-
-		if (cfg->slot_recovery_us > 0U) {
-			k_busy_wait(cfg->slot_recovery_us);
-		}
-	}
-
-	return ret;
-}
-
-/* Concurretly transmits and receives one 1-Wire byte */
-static int serial_tx_rx_byte(const struct device *dev, uint8_t tx_byte, uint8_t *rx_byte)
-{
 	__ASSERT_NO_MSG(rx_byte != NULL);
-	uint8_t byte_representation[8];
 
-	for (int i = 0; i < 8; ++i) {
-		/*
-		 * The uart start bit pulls the line low to indicate either
-		 * write Bit 1, or read low time.
-		 * Bit representations vary by speed mode.
-		 */
-		byte_representation[i] =
-			((tx_byte & (1 << i)) != 0) ? W1_SERIAL_BIT_1 : W1_SERIAL_BIT_0;
-	}
-
-	if (serial_tx_rx(dev, &byte_representation[0], &byte_representation[0], 8,
-			 CONFIG_W1_ZEPHYR_SERIAL_BIT_TIMEOUT) < 0) {
+	if (w1_serial_set_baud(dev, baud, false) != 0) {
 		return -EIO;
 	}
 
-	*rx_byte = 0;
-	for (int i = 0; i < 8; ++i) {
-		/*
-		 * rx-byte different from 0xFF indicates that a peripheral has
-		 * pulled line low to transmit a 0 bit, otherwise a 1 bit.
-		 */
-		*rx_byte |= (uint8_t)(byte_representation[i] == 0xFF) << i;
+	while (uart_poll_in(cfg->uart_dev, &dummy) == 0) {
+		/* poll in any buffered data */
+	}
+
+	uart_poll_out(cfg->uart_dev, tx_byte);
+	end = sys_timepoint_calc(K_USEC(timeout));
+
+	do {
+		ret = uart_poll_in(cfg->uart_dev, rx_byte);
+	} while (ret != 0 && !sys_timepoint_expired(end));
+
+	if (ret != 0) {
+		return ret;
+	}
+
+	if (cfg->slot_recovery_us > 0U) {
+		k_busy_wait(cfg->slot_recovery_us);
 	}
 
 	return 0;
@@ -141,16 +149,19 @@ static int w1_serial_reset_bus(const struct device *dev)
 	struct w1_serial_data *data = dev->data;
 	const uint8_t reset_byte_tx =
 		data->overdrive_active ? cfg->od_reset_byte : W1_SERIAL_STD_RESET_BYTE;
+	const uint32_t reset_baud =
+		data->overdrive_active ? cfg->od_reset_baud : W1_SERIAL_STD_RESET_BAUD;
 	uint8_t reset_byte_rx = 0;
 	/* reset uses 115200/9600=12 slower baudrate,
 	 * adjust timeout accordingly, also valid for overdrive speed.
 	 */
 	const uint32_t reset_timeout = CONFIG_W1_ZEPHYR_SERIAL_BIT_TIMEOUT * 12;
 
-	data->uart_cfg.baudrate =
-		data->overdrive_active ? cfg->od_reset_baud : W1_SERIAL_STD_RESET_BAUD;
-	if (uart_configure(cfg->uart_dev, &data->uart_cfg) != 0) {
-		LOG_ERR("Failed set baud rate for reset pulse");
+	/*
+	 * Force reconfigure before pre_reset_recovery_us in case the UART was
+	 * reconfigured externally.
+	 */
+	if (w1_serial_set_baud(dev, reset_baud, true) != 0) {
 		return -EIO;
 	}
 
@@ -158,15 +169,8 @@ static int w1_serial_reset_bus(const struct device *dev)
 		k_usleep(cfg->pre_reset_recovery_us);
 	}
 
-	if (serial_tx_rx(dev, &reset_byte_tx, &reset_byte_rx, 1, reset_timeout) < 0) {
+	if (serial_tx_rx(dev, reset_byte_tx, &reset_byte_rx, reset_timeout, reset_baud) < 0) {
 		LOG_ERR("tx_rx_error reset_present");
-		return -EIO;
-	}
-
-	data->uart_cfg.baudrate =
-		data->overdrive_active ? cfg->od_data_baud : W1_SERIAL_STD_DATA_BAUD;
-	if (uart_configure(cfg->uart_dev, &data->uart_cfg) != 0) {
-		LOG_ERR("Failed set baud rate for data transfer");
 		return -EIO;
 	}
 
@@ -179,24 +183,39 @@ static int w1_serial_reset_bus(const struct device *dev)
 
 static int w1_serial_read_bit(const struct device *dev)
 {
-	uint8_t tx_bit = W1_SERIAL_READ_REQ_BYTE;
+	const struct w1_serial_config *cfg = dev->config;
+	const struct w1_serial_data *data = dev->data;
+	const uint32_t baud = data->overdrive_active ? cfg->od_read_baud : W1_SERIAL_STD_DATA_BAUD;
 	uint8_t rx_bit;
 
-	if (serial_tx_rx(dev, &tx_bit, &rx_bit, 1, CONFIG_W1_ZEPHYR_SERIAL_BIT_TIMEOUT) != 0) {
+	if (serial_tx_rx(dev, W1_SERIAL_READ_REQ_BYTE, &rx_bit, CONFIG_W1_ZEPHYR_SERIAL_BIT_TIMEOUT,
+			 baud) != 0) {
 		return -EIO;
-	};
+	}
+
+	if (data->overdrive_active) {
+		return (rx_bit | BIT_MASK(cfg->od_read_sample_bit_start)) ==
+		       W1_SERIAL_READ_REQ_BYTE;
+	}
 
 	return rx_bit == W1_SERIAL_READ_REQ_BYTE;
 }
 
 static int w1_serial_write_bit(const struct device *dev, const bool bit)
 {
+	const struct w1_serial_config *cfg = dev->config;
+	const struct w1_serial_data *data = dev->data;
+	uint32_t baud = W1_SERIAL_STD_DATA_BAUD;
 	uint8_t tx_bit;
 	uint8_t rx_bit;
 
+	if (data->overdrive_active) {
+		baud = bit ? cfg->od_write1_baud : cfg->od_write0_baud;
+	}
+
 	tx_bit = bit ? W1_SERIAL_BIT_1 : W1_SERIAL_BIT_0;
 
-	if (serial_tx_rx(dev, &tx_bit, &rx_bit, 1, CONFIG_W1_ZEPHYR_SERIAL_BIT_TIMEOUT) != 0) {
+	if (serial_tx_rx(dev, tx_bit, &rx_bit, CONFIG_W1_ZEPHYR_SERIAL_BIT_TIMEOUT, baud) != 0) {
 		return -EIO;
 	}
 	return 0;
@@ -204,11 +223,15 @@ static int w1_serial_write_bit(const struct device *dev, const bool bit)
 
 static int w1_serial_read_byte(const struct device *dev)
 {
-	uint8_t tx_byte = 0xFF;
-	uint8_t rx_byte;
+	uint8_t rx_byte = 0U;
 
-	if (serial_tx_rx_byte(dev, tx_byte, &rx_byte) != 0) {
-		return -EIO;
+	for (int i = 0; i < 8; ++i) {
+		int bit = w1_serial_read_bit(dev);
+
+		if (bit < 0) {
+			return bit;
+		}
+		rx_byte |= (uint8_t)bit << i;
 	}
 
 	return rx_byte;
@@ -216,37 +239,25 @@ static int w1_serial_read_byte(const struct device *dev)
 
 static int w1_serial_write_byte(const struct device *dev, const uint8_t byte)
 {
-	uint8_t rx_byte;
-
-	return serial_tx_rx_byte(dev, byte, &rx_byte);
+	for (int i = 0; i < 8; ++i) {
+		if (w1_serial_write_bit(dev, (byte & (1 << i)) != 0) != 0) {
+			return -EIO;
+		}
+	}
+	return 0;
 }
 
 static int w1_serial_configure(const struct device *dev, enum w1_settings_type type, uint32_t value)
 {
-	const struct w1_serial_config *cfg = dev->config;
 	struct w1_serial_data *data = dev->data;
-	int ret = 0;
-	bool temp;
 
 	switch (type) {
 	case W1_SETTING_SPEED:
-		temp = (bool)value;
-		if (temp == data->overdrive_active) {
-			break;
-		}
-
-		data->overdrive_active = temp;
-		data->uart_cfg.baudrate =
-			data->overdrive_active ? cfg->od_data_baud : W1_SERIAL_STD_DATA_BAUD;
-		if (uart_configure(cfg->uart_dev, &data->uart_cfg) != 0) {
-			LOG_ERR("Failed set baud rate for data transfer");
-			ret = -EIO;
-		}
-		break;
+		data->overdrive_active = (value != 0U);
+		return 0;
 	default:
-		ret = -ENOTSUP;
+		return -ENOTSUP;
 	}
-	return ret;
 }
 
 static int w1_serial_init(const struct device *dev)
@@ -288,13 +299,19 @@ static DEVICE_API(w1, w1_serial_driver_api) = {
 	.configure = w1_serial_configure,
 };
 
+#define W1_ZEPHYR_SERIAL_OD_BAUD(inst, prop)                                                       \
+	DT_INST_PROP_OR(inst, prop, DT_INST_PROP(inst, overdrive_data_baud))
+
 #define W1_ZEPHYR_SERIAL_INIT(inst)                                                                \
 	static const struct w1_serial_config w1_serial_cfg_##inst = {                              \
 		.uart_dev = DEVICE_DT_GET(DT_INST_BUS(inst)),                                      \
 		.controller_config.peripheral_count = W1_INST_PERIPHERAL_COUNT(inst),              \
-		.od_data_baud = DT_INST_PROP(inst, overdrive_data_baud),                           \
+		.od_read_baud = W1_ZEPHYR_SERIAL_OD_BAUD(inst, overdrive_read_baud),               \
+		.od_write0_baud = W1_ZEPHYR_SERIAL_OD_BAUD(inst, overdrive_write0_baud),           \
+		.od_write1_baud = W1_ZEPHYR_SERIAL_OD_BAUD(inst, overdrive_write1_baud),           \
 		.od_reset_baud = DT_INST_PROP(inst, overdrive_reset_baud),                         \
 		.od_reset_byte = DT_INST_PROP(inst, overdrive_reset_byte),                         \
+		.od_read_sample_bit_start = DT_INST_PROP(inst, overdrive_read_sample_bit_start),   \
 		.pre_reset_recovery_us = DT_INST_PROP(inst, pre_reset_recovery_us),                \
 		.slot_recovery_us = DT_INST_PROP(inst, slot_recovery_us),                          \
 	};                                                                                         \
